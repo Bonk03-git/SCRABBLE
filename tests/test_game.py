@@ -1,6 +1,6 @@
 import pytest
 
-from scrabble.game import PREMIUMS, VALUES, Game, MoveError, drop_isolated, empty_board, final_scores, find_move
+from scrabble.game import PREMIUMS, VALUES, Game, as_read, MoveError, drop_isolated, empty_board, final_scores, find_move
 from scrabble.tiles import TILE_COUNTS
 
 
@@ -264,3 +264,19 @@ def test_take_back_undoes_the_last_move_as_a_loss():
     game.play(first)                                               # a pause can't be taken back
     with pytest.raises(ValueError):
         game.take_back()
+
+
+def test_a_blank_keeps_its_letter_and_scores_zero():
+    game = Game(["Ann", "Bob"])
+    read = place(empty_board(), 7, 6, "K?T")
+    _, move = game.play(read)
+    assert move.words[0].text == "K?T"
+    move = game.define({(7, 7): "o"})
+    assert move.words[0].text == "KoT" and move.score == (2 + 0 + 2) * 2 and move.tiles[1] == (7, 7, "o")
+    assert game.history[-1][1] is move and game.board[7, 7] == "o"
+    left = game.left_value()
+    _, move = game.play(place(read, 8, 7, "A", across=False))      # the reader still sees "?" there
+    assert game.misread == [] and move.words[0].text == "oA" and move.score == 0 + 1
+    assert game.left_value() == left - 1 and (as_read(game.board) == place(read, 8, 7, "A", across=False)).all()
+    with pytest.raises(ValueError):                                # no new blank in this move
+        game.define({(8, 7): "B"})

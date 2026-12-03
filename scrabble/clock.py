@@ -11,7 +11,11 @@ legal move, the clock goes back to the moment it was pressed: the time the next 
 meanwhile is given back, the turn returns to the player who pressed and the clock stops. Then S
 counts the move as a loss (PFS 3.2.3: the player takes the tiles back, scores 0 and the next
 player's time runs), and Enter (after the tiles or the camera are put right, if the photo was
-misread) ends the turn again with a new photo. C challenges the last move ("Sprawdzam", PFS 4.7):
+misread) ends the turn again with a new photo. A move with new blanks is finished only once the
+player has said which letter each blank stands for (PFS 4.2.1): after the board is read the turn
+goes back to them, with their time running, and a form asks for the letters (a click on a letter,
+or typing it); Enter confirms and passes the turn on. If the photo was misread (a letter read as a
+blank), "New photo" takes it again. C challenges the last move ("Sprawdzam", PFS 4.7):
 the player whose turn it is checks the words the previous player just made in the dictionary
 (scrabble.words, sjp.pl) before ending their own turn; if one is not allowed, that move is taken
 back as a loss (4.8.1: the tiles go back on the rack, 0 points), otherwise nothing changes (4.8.3).
@@ -53,7 +57,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from scrabble.game import OUT, PASSES, TIME, Game, MoveError, describe, end_text, final_scores, natural_key, save_record
+from scrabble.game import (OUT, PASSES, TIME, Game, MoveError, cell_of, describe, end_text, final_scores, natural_key,
+                           save_record)
+from scrabble.tiles import BLANK, CELLS, cell_name
 from scrabble.words import Dictionary
 
 PAGE = """<!doctype html>
@@ -94,12 +100,48 @@ PAGE = """<!doctype html>
   #end button { font: inherit; padding: .5em 1.2em; border-radius: 8px; border: 0; background: var(--active);
                 color: #fff; cursor: pointer; margin-top: .5em; }
   #end .final { font-size: 1.4em; margin: .3em 0; display: flex; justify-content: space-between; }
+  #blanks { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+            background: rgba(0, 0, 0, .75); padding: 16px; }
+  #blanks[hidden] { display: none; }
+  #blanks .box { background: var(--panel); border-radius: 16px; padding: 1.2em 1.6em; max-width: 40em; width: 100%;
+                 box-sizing: border-box; }
+  #blanks h2 { margin: 0 0 .2em; font-size: 1.6em; }
+  #blanks p { color: var(--dim); margin: .3em 0 .8em; }
+  .words { display: flex; flex-direction: column; gap: .5em; margin-bottom: 1em; }
+  .word { display: flex; gap: 4px; flex-wrap: wrap; }
+  .tile { position: relative; width: 2.2em; height: 2.2em; line-height: 2.2em; text-align: center; border-radius: 6px;
+          font-weight: 800; font-size: 1.3em; color: #2a2118; background: linear-gradient(160deg, #fbefcf, #ecd49c); }
+  /* a blank: its letter misty, the tile framed with a dashed line, so it reads as an empty tile given a letter */
+  .tile.blank { background: #f5ecd6; color: rgba(42, 33, 24, .45); text-shadow: 0 0 3px rgba(42, 33, 24, .5);
+                outline: 2px dashed #8a7b5c; outline-offset: -4px; cursor: pointer; }
+  .tile.blank.current { box-shadow: 0 0 0 3px var(--active); }
+  .tile.blank.empty::after { content: "?"; color: #b3a37f; text-shadow: none; }
+  .tile .cell { position: absolute; left: 0; right: 0; bottom: -1.5em; font-size: .45em; line-height: 1.2;
+                color: var(--dim); font-weight: 400; text-shadow: none; }
+  .letters { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; }
+  .letters button, #blanks .actions button { font: inherit; font-weight: 700; padding: .5em 0; border-radius: 8px;
+                                             border: 0; background: #333; color: var(--text); cursor: pointer; }
+  .letters button:hover { background: #444; }
+  #blanks .actions { display: flex; gap: .8em; margin-top: 1em; }
+  #blanks .actions button { padding: .5em 1.2em; }
+  #blanks .actions .ok { background: var(--active); }
+  #blanks .actions .ok:disabled { opacity: .4; cursor: default; }
 </style>
 </head>
 <body>
 <div id="players"></div>
 <div id="last"></div>
 <div id="status"><span id="keys"></span>__LINKS__</div>
+<div id="blanks" hidden><div class="box">
+  <h2>Which letter is the blank?</h2>
+  <p>Click a letter or type it; Enter confirms. The turn passes on only after every blank has a letter.</p>
+  <div class="words" id="blank-words"></div>
+  <div class="letters" id="blank-letters"></div>
+  <div class="actions">
+    <button class="ok" id="blank-ok">Confirm (Enter)</button>
+    <button id="blank-retake" title="A letter was read as a blank: take the photo again">Misread: new photo</button>
+  </div>
+</div></div>
 <div id="end" hidden><div class="box">
   <h2>Game over</h2>
   <p id="why"></p>
@@ -115,6 +157,8 @@ let scores, last, bag, reading = 0;       // reading: turns sent but not answere
 let over = null;                          // why the game ended (the server's end_info), once it has
 let out;                                  // out[i]: player i's time ran out, so they make no more moves
 let refused = null;                       // the player whose move was refused, until S or Enter settles it
+let blanks = null;                        // the move whose blanks need letters: {player, cells, words, chosen, at}
+const LETTERS = "AĄBCĆDEĘFGHIJKLŁMNŃOÓPRSŚTUWYZŹŻ";
 // Turns go to the server at once, so the camera takes each photo when the clock is pressed; the
 // server scores them in order, and an answer older than the one shown, or from before a reset, is dropped.
 let sent = 0, shown = 0, epoch = 0;
@@ -137,6 +181,7 @@ function send(path, data, then) {
 function reset() {
   left = PLAYERS.map(() => LIMIT);
   turn = 0; running = false; since = null; refused = null;
+  closeBlanks();
   scores = SCORING ? PLAYERS.map(() => 0) : null; last = ""; bag = null; over = null;
   out = PLAYERS.map(() => false);
   document.getElementById("end").hidden = true;
@@ -167,7 +212,7 @@ function next(i) {                       // the next player who still has time
 }
 
 function endTurn(exchange) {
-  if (over) return;
+  if (over || blanks) return;
   if (refused !== null) { retake(); return; }
   if (!running) {                         // the first press starts the game, or resumes it
     running = true; since = now();
@@ -180,6 +225,7 @@ function endTurn(exchange) {
   send("turn", {turn: mover, player: PLAYERS[mover], used: used / 1000, left: left[mover] / 1000,
                 exchange: exchange === true}, result => {
     if (result.refused === mover && n === sent && !over) refuse(mover, nextLeft);
+    else if (result.blanks && result.blanks.player === mover && n === sent && !over) askBlanks(mover, nextLeft, result.blanks);
   });
   running = true; since = now();
   render();
@@ -192,6 +238,103 @@ function refuse(mover, nextLeft) {
   if (running) stop();
   left[turn] = nextLeft;
   turn = mover; refused = mover;
+}
+
+// The move has new blanks (PFS 4.2.1: the player says their letters before stopping the clock): back
+// to the mover, whose time runs again, and the next player gets back the time used meanwhile.
+function askBlanks(mover, nextLeft, info) {
+  if (running) stop();
+  left[turn] = nextLeft;
+  turn = mover;
+  running = true; since = now();
+  blanks = {player: mover, cells: info.cells, words: info.words, chosen: {}, at: 0};
+  const grid = document.getElementById("blank-letters");
+  grid.innerHTML = "";
+  for (const letter of LETTERS) {
+    const button = document.createElement("button");
+    button.textContent = letter;
+    button.onclick = () => pick(letter);
+    grid.appendChild(button);
+  }
+  document.getElementById("blanks").hidden = false;
+  showBlanks();
+}
+
+function showBlanks() {
+  const box = document.getElementById("blank-words");
+  box.innerHTML = "";
+  // The words with the blanks in them; a blank in no word (a move accepted anyway) on its own.
+  const words = blanks.words.length ? blanks.words
+    : blanks.cells.map(cell => [{cell: cell, symbol: "?"}]);
+  for (const word of words) {
+    const row = document.createElement("div");
+    row.className = "word";
+    for (const t of word) {
+      const tile = document.createElement("div");
+      if (t.symbol === "?") {
+        const letter = blanks.chosen[t.cell];
+        tile.className = "tile blank" + (letter ? "" : " empty")
+          + (blanks.cells[blanks.at] === t.cell ? " current" : "");
+        tile.textContent = letter || "";
+        tile.onclick = () => { blanks.at = blanks.cells.indexOf(t.cell); showBlanks(); };
+        const cell = document.createElement("span");
+        cell.className = "cell"; cell.textContent = t.cell;
+        tile.appendChild(cell);
+      } else {
+        tile.className = "tile";
+        tile.textContent = t.symbol.toUpperCase();
+      }
+      row.appendChild(tile);
+    }
+    box.appendChild(row);
+  }
+  document.getElementById("blank-ok").disabled = !blanks.cells.every(c => blanks.chosen[c]);
+}
+
+function pick(letter) {                   // the letter for the current blank, then on to the next one without
+  blanks.chosen[blanks.cells[blanks.at]] = letter;
+  const free = blanks.cells.findIndex(c => !blanks.chosen[c]);
+  if (free >= 0) blanks.at = free;
+  showBlanks();
+}
+
+function closeBlanks() {
+  blanks = null;
+  document.getElementById("blanks").hidden = true;
+}
+
+function defineBlanks() {                 // Enter: the letters are given, the move is finished and the turn passes on
+  if (!blanks.cells.every(c => blanks.chosen[c])) return;
+  const mover = blanks.player;
+  send("blanks", {turn: mover, player: PLAYERS[mover], letters: blanks.chosen});
+  closeBlanks();
+  stop();
+  turn = next(mover);
+  running = true; since = now();
+  render();
+}
+
+function retakeBlanks() {                 // the photo was misread: the move is undone and a new photo taken
+  closeBlanks();
+  endTurn();
+}
+
+function blankKey(e) {
+  const letter = e.key.toUpperCase();
+  if (e.key.length === 1 && LETTERS.includes(letter)) pick(letter);
+  else if (e.key === "Enter") defineBlanks();
+  else if (e.key === "Backspace") {
+    const filled = blanks.chosen[blanks.cells[blanks.at]];
+    if (!filled && blanks.at > 0) blanks.at--;
+    delete blanks.chosen[blanks.cells[blanks.at]];
+    showBlanks();
+  }
+  else if (e.key === "ArrowLeft" || e.key === "ArrowUp") { blanks.at = Math.max(0, blanks.at - 1); showBlanks(); }
+  else if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+    blanks.at = Math.min(blanks.cells.length - 1, blanks.at + 1); showBlanks();
+  }
+  else return;
+  e.preventDefault();
 }
 
 function loss() {                         // S: the refused move counts as a loss (PFS 3.2.3)
@@ -214,7 +357,7 @@ function retake() {                       // Enter: the photo was misread, so ta
 }
 
 function pause() {
-  if (over || refused !== null) return;
+  if (over || refused !== null || blanks) return;
   if (running) stop(); else if (since !== null) { running = true; since = now(); }
   render();
 }
@@ -223,6 +366,7 @@ function pause() {
 // and the others play on; the game ends when everyone's time has run out.
 function timeUp() {
   stop();
+  if (blanks && blanks.player === turn) closeBlanks();    // the move in progress is taken back (6.2.2)
   out[turn] = true;
   if (SCORING) send("timeout", {turn: turn, player: PLAYERS[turn]});   // the last one's answer ends the game
   if (out.every(o => o)) {
@@ -319,6 +463,7 @@ function render() {
   document.getElementById("last").textContent = reading ? "Reading the board…" : last;
   document.getElementById("keys").textContent =
     (over ? "Game over  ·  R: new game"
+     : blanks ? PLAYERS[blanks.player] + ": which letter is the blank? Their time runs until it is given"
      : refused !== null ? "Move refused: " + PLAYERS[refused] + "'s turn again  ·  S: count it as a loss "
        + "(tiles back on the rack, 0 points)  ·  Enter: it was misread, take a new photo  ·  R: reset"
      : since === null ? "Enter / Space: start  ·  " + PLAYERS[0] + " begins"
@@ -329,6 +474,7 @@ function render() {
 
 document.addEventListener("keydown", e => {
   if (e.repeat || e.target.tagName === "INPUT") return;      // typing the racks' points
+  if (blanks) { blankKey(e); return; }
   if (e.key === "Enter" || e.key === " ") { e.preventDefault(); endTurn(); }
   else if ((e.key === "x" || e.key === "X") && running) endTurn(true);
   else if ((e.key === "c" || e.key === "C") && running && SCORING && refused === null && !over) challenge();
@@ -336,6 +482,8 @@ document.addEventListener("keydown", e => {
   else if ((e.key === "s" || e.key === "S") && refused !== null && !over) loss();
   else if ((e.key === "r" || e.key === "R") && !running) reset();
 });
+document.getElementById("blank-ok").onclick = () => defineBlanks();
+document.getElementById("blank-retake").onclick = () => retakeBlanks();
 setInterval(() => { if (running) { if (timeLeft(turn) <= 0) timeUp(); render(); } }, 100);
 reset();
 </script>
@@ -403,6 +551,7 @@ class Scorer:
         self.final = None                       # scores after the end of the game's reckoning
         self.refused = None                     # the player whose last turn was refused, until it is settled
         self.challengeable = None               # the player whose scored move can still be challenged
+        self.blanks = None                      # (player, cell names, can be challenged) of a move whose blanks need letters
         if self.camera is not None:             # the preview shows the new game at once
             save_record(self.game_folder(), self.players, self.moves)
 
@@ -465,13 +614,20 @@ class Scorer:
     def record(self, path, index, forced=False, exchange=False, refused=False):
         if self.camera is not None:
             self.moves.append({"photo": path.name, "player": self.players[index], "forced": forced,
-                               "refused": refused, "loss": False, "exchange": exchange, "challenged": False})
+                               "refused": refused, "loss": False, "exchange": exchange, "challenged": False,
+                               "undone": False})
             save_record(self.folder, self.players, self.moves)
 
     def turn(self, index, exchange=False):
         """Score the turn of player `index` (`exchange`: they marked it as an exchange on the clock);
-        returns the text to show. A refused move leaves `refused` set to `index`."""
+        returns the text to show. A refused move leaves `refused` set to `index`; a move with new blanks
+        leaves `blanks` set until their letters are given (`define`). A new turn of the same player
+        while the letters are still wanted means the photo was misread: that move is undone first."""
         self.refused = self.challengeable = None
+        if self.blanks is not None:
+            if self.blanks[0] == index:
+                self.undo_move()
+            self.blanks = None          # another player went on: the blanks stay without letters
         try:
             path = self.take_photo()
         except ValueError as e:
@@ -490,21 +646,67 @@ class Scorer:
             text = describe(player, move, exchange=exchange)
             self.record(path, index, exchange=exchange)
             if move is not None:
-                self.challengeable = index
-                if self.dictionary is not None:
-                    self.dictionary.prefetch([w.text for w in move.words])
+                self.scored(index, move)
         except MoveError as e:
             self.record(path, index, forced=self.accept_refused, exchange=exchange, refused=not self.accept_refused)
             if not self.accept_refused:
                 self.refused = index
                 return f"{path.name}  {self.players[index]}: move refused ({e})"
-            self.game.play(board, force=True, exchange=exchange)
+            _, move = self.game.play(board, force=True, exchange=exchange)
+            self.scored(index, move, forced=True)
             text = f"{self.players[index]}: accepted anyway for 0 points ({e})"
         if self.game.misread:
             text += f"; kept the old tiles at {', '.join(self.game.misread)}"
         if self.game.ignored:
             text += f"; ignored the tiles at {', '.join(self.game.ignored)}"
+        if self.blanks is not None:
+            text += f"; which letter is the blank at {', '.join(self.blanks[1])}?"
         return f"{path.name}  {text}"
+
+    def scored(self, index, move, forced=False):
+        """After a move went on the board: ask for its blanks' letters (PFS 4.2.1), or else let the next
+        player challenge it and look its words up meanwhile."""
+        cells = [cell_name(r * CELLS + c) for r, c, symbol in move.tiles if symbol == BLANK]
+        if cells:
+            self.blanks = (index, cells, not forced)
+        elif not forced:
+            self.challengeable = index
+            if self.dictionary is not None:
+                self.dictionary.prefetch([w.text for w in move.words])
+
+    def undo_move(self):
+        """Undo the move whose blanks were still wanted, as if it was never played."""
+        self.game.undo()
+        self.blanks = None
+        if self.camera is not None and self.moves:
+            self.moves[-1]["undone"] = True
+            save_record(self.folder, self.players, self.moves)
+
+    def define(self, index, letters):
+        """Player `index` gives the letters of their move's blanks, {cell name: letter}; returns the text
+        to show. Raises ValueError for letters that don't fit the blanks."""
+        if self.blanks is None or self.blanks[0] != index:
+            raise ValueError("no blanks to define")
+        _, cells, scorable = self.blanks
+        if set(letters) != set(cells):
+            raise ValueError("a letter is needed for every new blank")
+        move = self.game.define({cell_of(cell): letter for cell, letter in letters.items()})
+        self.blanks = None
+        if self.camera is not None and self.moves:
+            self.moves[-1]["blanks"] = {cell: str(letters[cell]).upper() for cell in cells}
+            save_record(self.folder, self.players, self.moves)
+        if scorable:
+            self.scored(index, move)
+        return describe(self.players[index], move)
+
+    def blanks_info(self):
+        """What the clock's blank form needs: the mover, the blanks' cells and the move's words, each
+        a list of (cell, symbol), so the form can show the words with the letters being picked."""
+        index, cells, _ = self.blanks
+        move = self.game.history[-1][1]
+        words = [[{"cell": cell_name(r * CELLS + c), "symbol": l.symbol} for l in w.letters for r, c in [l.cell]]
+                 for w in move.words]
+        return {"player": index, "cells": cells, "words": [w for w in words if any(t["symbol"] == BLANK for t in w)]}
 
     def loss(self, index):
         """Player `index`'s refused move counts as a loss (PFS 3.2.3): they take their tiles back and
@@ -550,9 +752,12 @@ class Scorer:
                 f"the tiles off the board, a loss for 0 points")
 
     def time_out(self, index):
-        """Player `index`'s time ran out (PFS 6.2.1); returns the text to show."""
+        """Player `index`'s time ran out (PFS 6.2.1); a move of theirs still waiting for its blanks'
+        letters is taken back (6.2.2). Returns the text to show."""
         player = self.players[index]
         self.challengeable = None
+        if self.blanks is not None and self.blanks[0] == index:
+            self.undo_move()
         self.game.time_out(player)
         playing = [p for p in self.players if p not in self.game.timed_out]
         if not playing:
@@ -590,6 +795,9 @@ class Scorer:
         scores = self.final or self.game.scores
         result = {"text": text, "scores": [scores[p] for p in self.players], "bag": self.game.bag,
                   "refused": self.refused}
+        if self.blanks is not None:
+            result["blanks"] = self.blanks_info()
+            return result                       # the game can't end before the move is finished
         end = self.game.end()
         if end and self.final is None:
             result["end"] = self.end_info(*end)
@@ -661,18 +869,20 @@ def make_server(players, minutes, port=0, host="127.0.0.1", scorer=None, camera=
             if camera and url.path in ("/camera/photo", "/camera/grid"):
                 self.camera_post(url)
                 return
-            if url.path not in ("/turn", "/timeout", "/loss", "/challenge", "/reset", "/end"):
+            if url.path not in ("/turn", "/timeout", "/loss", "/challenge", "/blanks", "/reset", "/end"):
                 self.send_error(404)
                 return
             try:
                 data = json.loads(self.body())
-                if url.path in ("/turn", "/timeout", "/loss", "/challenge"):
+                if url.path in ("/turn", "/timeout", "/loss", "/challenge", "/blanks"):
                     player = str(data["player"])
                     index = int(data.get("turn", players.index(player) if player in players else -1))
                     if not 0 <= index < len(players):
                         raise ValueError("no such player")
                 if url.path == "/turn":
                     used, left, exchange = float(data["used"]), float(data["left"]), bool(data.get("exchange"))
+                elif url.path == "/blanks":
+                    letters = {str(cell): str(letter) for cell, letter in dict(data["letters"]).items()}
                 elif url.path == "/end":
                     reason, player = str(data["reason"]), data.get("player")
                     if reason not in (OUT, PASSES, TIME) or (player is not None and player not in players):
@@ -704,6 +914,12 @@ def make_server(players, minutes, port=0, host="127.0.0.1", scorer=None, camera=
                     text = scorer.loss(index)
                 elif url.path == "/challenge":
                     text = scorer.challenge(index)
+                    print(f"  {text}", flush=True)
+                elif url.path == "/blanks":
+                    try:
+                        text = scorer.define(index, letters)
+                    except ValueError as e:
+                        text = f"{players[index]}: {e}"
                     print(f"  {text}", flush=True)
                 elif url.path == "/end":
                     text = scorer.finish(reason, player, racks)

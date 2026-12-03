@@ -35,7 +35,7 @@ import streamlit as st
 from scrabble.board import CELLS, IMAGE_EXTS, rectify
 from scrabble.corners import draw, fit, load_model as load_corner_model, predict_corners
 from scrabble.game import (BINGO, LETTER_BONUS, OUT, PREMIUMS, RACK, RECORD, VALUES, WORD_BONUS, Game, MoveError,
-                           drop_isolated, end_text, final_scores, load_record, natural_key)
+                           cell_of, drop_isolated, end_text, final_scores, load_record, natural_key, value)
 from scrabble.ocr import draw_read, load_model, read_board
 from scrabble.words import Dictionary
 from scrabble.tiles import EMPTY, ROW_NAMES, CELL_PX
@@ -82,6 +82,9 @@ CSS = """
                   box-shadow: 0 0 0 .45cqw #f08c00, 0 .6cqw 1.2cqw rgba(0, 0, 0, .45)}
 .board .tile.ghost {background: rgba(251, 239, 207, .55); color: #5e1410; box-shadow: none;
                     outline: .4cqw dashed #ff6b5e; outline-offset: -.2cqw}
+/* a blank given a letter (lower case on the board): the letter misty, the tile framed with a dashed line */
+.board .tile.blank {background: #f6eedb; color: rgba(42, 33, 24, .42); text-shadow: 0 0 .5cqw rgba(42, 33, 24, .45);
+                    outline: .3cqw dashed #8a7b5c; outline-offset: -.6cqw}
 .board .tile.misread {box-shadow: 0 0 0 .5cqw #e5332a, 0 .35cqw 0 #b8955a}
 .board .tile.unsure {color: #c0161b}
 .board .tile.unsure::after {content: ""; position: absolute; left: .55cqw; bottom: .55cqw; width: 1cqw; height: 1cqw;
@@ -99,6 +102,7 @@ CSS = """
 .legend .chip.misread {box-shadow: 0 0 0 2px #e5332a}
 .legend .chip.ghost {background: rgba(251, 239, 207, .6); outline: 2px dashed #ff6b5e; outline-offset: -1px}
 .legend .chip.unsure {color: #c0161b}
+.legend .chip.blank {background: #f6eedb; color: rgba(42, 33, 24, .45); outline: 1px dashed #8a7b5c; outline-offset: -3px}
 
 .players {display: flex; flex-wrap: wrap; gap: 12px; margin: 0 0 4px; font-family: sans-serif}
 .player {flex: 1 1 190px; display: flex; align-items: center; gap: 14px; padding: 12px 16px; border-radius: 14px;
@@ -140,6 +144,9 @@ CSS = """
              color: #2a2118; background: linear-gradient(160deg, #fbefcf, #ecd49c); box-shadow: 0 2px 0 #b8955a}
 .card .face.new {background: linear-gradient(160deg, #fff4b8, #ffd34a); box-shadow: 0 0 0 2px #f08c00, 0 2px 0 #b8955a}
 .card .face.old {filter: saturate(.4); opacity: .7}
+.card .face.blank {background: #f6eedb; color: rgba(42, 33, 24, .42); text-shadow: 0 0 2px rgba(42, 33, 24, .5);
+                   outline: 1.5px dashed #8a7b5c; outline-offset: -4px}
+.card .word .bl {color: #9a8f7a; text-decoration: underline dashed; text-underline-offset: 3px}
 .card .face sub {position: absolute; right: 3px; bottom: -11px; font-size: 9px; font-weight: 600}
 .card .pts {font-size: 12px; margin-top: 3px; color: #2b2a26}
 .card .tag {display: inline-block; font-size: 9px; font-weight: 800; padding: 0 4px; border-radius: 3px; margin-top: 2px}
@@ -225,6 +232,8 @@ def board_html(board, prob=None, new=(), words=(), misread=(), ghosts=None):
                                  f'title="{where}: {name}">{"&#9733;" if star else short}</div>')
                 continue
             classes = ["sq", "tile"]
+            if symbol.islower():          # a blank given a letter
+                classes.append("blank")
             if (r, c) in new:
                 classes.append("new")
             elif (r, c) in words:
@@ -234,9 +243,9 @@ def board_html(board, prob=None, new=(), words=(), misread=(), ghosts=None):
             if (r, c) in misread:
                 classes.append("misread")
             badge = tag(premium) if (r, c) in new and premium != "." else ""
-            title = where + (f": {prob[r][c]:.0%} sure" if prob is not None else "")
-            cells.append(f'<div class="{" ".join(classes)}" title="{title}">{badge}{html.escape(symbol)}'
-                         f"<sub>{VALUES.get(symbol, '')}</sub></div>")
+            title = where + (": blank" if symbol.islower() else "") + (f": {prob[r][c]:.0%} sure" if prob is not None else "")
+            cells.append(f'<div class="{" ".join(classes)}" title="{title}">{badge}{html.escape(symbol.upper())}'
+                         f"<sub>{value(symbol)}</sub></div>")
     return f'<div class="board-wrap"><div class="board">{"".join(cells)}</div></div>'
 
 
@@ -251,6 +260,7 @@ def legend_html(*states):
         "misread": ("tile misread", "A", "read differently, old tile kept"),
         "ghost": ("ghost", "A", "read in the photo, not counted"),
         "unsure": ("tile unsure", "A", "network unsure (hover for %)"),
+        "blank": ("blank", "A", "blank, with the letter its player gave it"),
     }
     items += [f'<span><span class="chip {cls}">{letter}</span>{text}</span>'
               for cls, letter, text in (names[s] for s in states)]
@@ -267,10 +277,10 @@ def word_card(word, allowed=None):
     and whether the dictionary allows the word (`allowed`: True, False or None for unchecked)."""
     tiles, parts = [], []
     for l in word.letters:
-        face = "new" if l.new else "old"
+        face = ("new" if l.new else "old") + (" blank" if l.symbol.islower() else "")
         pts = f"{l.value}×{BONUS[l.premium]}" if l.premium in LETTER_BONUS else str(l.value)
         under = tag(l.premium, "tag") if l.premium else ("" if l.new else '<span class="tag plain">on board</span>')
-        tiles.append(f'<div class="t"><div class="face {face}">{html.escape(l.symbol)}<sub>{l.value}</sub></div>'
+        tiles.append(f'<div class="t"><div class="face {face}">{html.escape(l.symbol.upper())}<sub>{l.value}</sub></div>'
                      f'<div class="pts">{pts}</div>{under}</div>')
         parts.append(pts)
     letters_total = sum(l.points for l in word.letters)
@@ -280,7 +290,9 @@ def word_card(word, allowed=None):
         text += f", × {word.multiplier} ({' and '.join(word_premiums)}) = {word.score}"
     direction = "across" if word.across else "down"
     cls, verdict, why = VERDICTS[allowed]
-    return (f'<div class="card"><div class="title"><span class="word">{html.escape(word.text)}</span>'
+    text_html = "".join(f'<span class="bl" title="blank">{html.escape(ch.upper())}</span>' if ch.islower()
+                        else html.escape(ch) for ch in word.text)
+    return (f'<div class="card"><div class="title"><span class="word">{text_html}</span>'
             f'<span class="where">{word.start} {direction}</span>'
             f'<span class="verdict {cls}" title="{why}">{verdict}</span><span class="score">{word.score}</span></div>'
             f'<div class="tiles">{"".join(tiles)}</div><div class="sum">{text}</div></div>')
@@ -525,9 +537,12 @@ def play_game(photos, reading, players, record=None):
         kind = ("Exchange" if recorded[name].get("exchange") else "Pause") if name in recorded else "Pass / exchange"
         step = {"name": name, "key": key, "result": result, "player": game.player, "move": None, "error": None,
                 "kind": kind,
-                "forced": None, "loss": False, "challenged": False, "misread": [], "ignored": []}
+                "forced": None, "loss": False, "challenged": False, "undone": False, "misread": [], "ignored": []}
         if result is None:
             step["error"] = "can't open the photo"
+        elif recorded.get(name, {}).get("undone"):    # taken back on the clock: a misread photo, or time ran out
+            step["undone"] = True
+            step["error"] = "taken back on the clock, not counted"
         else:
             exchange = recorded.get(name, {}).get("exchange", False)
             try:
@@ -544,6 +559,12 @@ def play_game(photos, reading, players, record=None):
             if not step["error"]:
                 step["move"] = game.history[-1][1]
                 step["misread"] = list(game.misread)
+                letters = recorded.get(name, {}).get("blanks")
+                if letters and step["move"] is not None:     # the letters the player gave the blanks on the clock
+                    try:
+                        step["move"] = game.define({cell_of(cell): letter for cell, letter in letters.items()})
+                    except ValueError:
+                        pass                # this photo was read differently: the blanks stay without letters
                 # The next player challenged it on the clock and a word was not allowed: taken back as a loss.
                 if step["move"] is not None and recorded.get(name, {}).get("challenged"):
                     game.take_back()
@@ -576,7 +597,9 @@ def game_over(end, scores):
 def move_panel(step, k, steps, colours):
     """Who played the move and how it was scored, or why it was refused."""
     move, player = step["move"], step["player"]
-    if step["challenged"]:
+    if step["undone"]:
+        pill = '<span class="pill pass">Taken back</span>'
+    elif step["challenged"]:
         pill = '<span class="pill bad">Loss · challenged</span>'
     elif step["loss"]:
         pill = '<span class="pill bad">Loss</span>'
@@ -593,7 +616,11 @@ def move_panel(step, k, steps, colours):
             f'<div class="who">{html.escape(player)}</div></div>{pill}</div>')
 
     forced = st.session_state["forced"]
-    if step["error"]:
+    if step["undone"]:
+        st.info(f"**Taken back on the clock:** this photo was misread (a letter read as a blank) and {player} took a "
+                "new one, or their time ran out before the move was finished. It doesn't count.",
+                icon=":material/undo:")
+    elif step["error"]:
         then = (f"The players counted it as a loss: {player} took the tiles back for 0 points and the turn "
                 "moved on." if step["loss"] else f"The turn stays with {player}.")
         st.error(f"**This board can't be a legal move:** {step['error']}.\n\n{then} "
@@ -637,7 +664,7 @@ def moves_table(steps, players, k):
     rows = []
     for i, s in enumerate(steps):
         m = s["move"]
-        status = ("⛔ challenged" if s["challenged"] else "⛔ loss" if s["loss"] else "⛔ not counted" if s["error"] else "⚠️ accepted for 0" if s["forced"]
+        status = ("↩️ taken back" if s["undone"] else "⛔ challenged" if s["challenged"] else "⛔ loss" if s["loss"] else "⛔ not counted" if s["error"] else "⚠️ accepted for 0" if s["forced"]
                   else "✅ scored" if m else f"⏭️ {s['kind'].lower()}")
         words = (s["error"] if s["error"] else s["forced"] if s["forced"] else describe_words(m, s["verdict"]) if m else "")
         rows.append({"#": i + 1, "Player": s["player"], "Status": status, "Words": words,
@@ -695,8 +722,9 @@ def game_view(photos, reading, players, record=None):
             ignored = {(ROW_NAMES.index(m[0]), int(m[1:]) - 1) for m in step["ignored"]}
             ghosts = {(r, c): labels[r, c] for r, c in zip(*np.nonzero((labels != EMPTY) & (step["board"] == EMPTY)))
                       if (r, c) not in ignored}
-        states = [s for s, cells in (("new", new), ("word", words - new), ("misread", misread), ("ghost", ghosts))
-                  if cells]
+        blank = np.char.islower(step["board"].astype(str)).any()
+        states = [s for s, cells in (("new", new), ("word", words - new), ("misread", misread), ("ghost", ghosts),
+                                     ("blank", blank)) if cells]
         board_tab.html(board_html(step["board"], new=new, words=words, misread=misread, ghosts=ghosts)
                        + legend_html(*states))
         if step["result"] is None:

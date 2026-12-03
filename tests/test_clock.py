@@ -158,9 +158,9 @@ def test_camera_photos_and_record_are_saved_per_game(tmp_path):
     first = scorer.folder
     assert sorted(p.name for p in first.iterdir()) == ["001.jpg", "002.jpg", "003.jpg", "game.json"]
     assert game.load_record(first) == {"players": ["Ann", "Bob"], "moves": [
-        {"photo": "001.jpg", "player": "Bob", "forced": False, "refused": False, "loss": False, "exchange": False, "challenged": False},
-        {"photo": "002.jpg", "player": "Ann", "forced": False, "refused": False, "loss": False, "exchange": False, "challenged": False},
-        {"photo": "003.jpg", "player": "Bob", "forced": False, "refused": True, "loss": True, "exchange": False, "challenged": False}]}
+        {"photo": "001.jpg", "player": "Bob", "forced": False, "refused": False, "loss": False, "exchange": False, "challenged": False, "undone": False},
+        {"photo": "002.jpg", "player": "Ann", "forced": False, "refused": False, "loss": False, "exchange": False, "challenged": False, "undone": False},
+        {"photo": "003.jpg", "player": "Bob", "forced": False, "refused": True, "loss": True, "exchange": False, "challenged": False, "undone": False}]}
     scorer.reset()                                    # a new game gets a new folder
     scorer.turn(0)
     assert scorer.folder != first and scorer.folder.parent == tmp_path
@@ -346,7 +346,66 @@ def test_challenge_takes_back_a_move_with_a_word_not_allowed(tmp_path):
     assert scorer.game.history[-1] == ("Bob", None) and scorer.game.player == "Ann"
     assert game.load_record(scorer.folder)["moves"][-1] == {
         "photo": "002.jpg", "player": "Bob", "forced": False, "refused": False, "loss": True, "exchange": False,
-        "challenged": True}
+        "challenged": True, "undone": False}
     scorer.turn(0)                                                  # Ann lays AB herself
     scorer.turn(1)                                                  # Bob pauses
     assert scorer.challenge(0) == "Ann: no move to challenge"     # a pause has no words
+
+
+def test_a_move_with_a_blank_waits_for_its_letter(tmp_path):
+    import cv2
+    first = board_with((7, 6, "K"), (7, 7, "?"), (7, 8, "T"))
+    second = board_with((7, 6, "K"), (7, 7, "?"), (7, 8, "T"), (8, 7, "?"), (9, 7, "N"))
+    boards = {1: first, 2: second, 3: board_with((7, 6, "K"), (7, 7, "?"), (7, 8, "T"), (8, 7, "D"), (9, 7, "A"))}
+    read = lambda path: boards[round(cv2.imread(str(path))[8, 8, 0] / 60)]
+    words = FakeDictionary({"KoT"})
+    scorer = clock.Scorer(["Ann", "Bob"], tmp_path, read, camera=FakeCamera(), dictionary=words)
+    assert scorer.turn(0).endswith("which letter is the blank at H8?")
+    result = scorer.result("")
+    assert result["blanks"] == {"player": 0, "cells": ["H8"], "words": [[
+        {"cell": "H7", "symbol": "K"}, {"cell": "H8", "symbol": "?"}, {"cell": "H9", "symbol": "T"}]]}
+    assert scorer.challenge(1) == "Bob: no move to challenge" and words.prefetched == []
+    with pytest.raises(ValueError):
+        scorer.define(0, {"H9": "O"})                               # not a blank of this move
+    with pytest.raises(ValueError):
+        scorer.define(0, {"H8": "Q"})                               # not a Polish tile
+    assert scorer.define(0, {"H8": "o"}).startswith("Ann: KoT")
+    assert scorer.game.board[7, 7] == "o" and scorer.game.scores["Ann"] == (2 + 0 + 2) * 2
+    assert "blanks" not in scorer.result("") and words.prefetched == ["KoT"]
+    assert game.load_record(scorer.folder)["moves"][0]["blanks"] == {"H8": "O"}
+    assert "allowed, the move stands" in scorer.challenge(1)
+
+    scorer.turn(1)                                                  # Bob: a blank at I8, and N
+    assert scorer.blanks[1] == ["I8"] and scorer.game.misread == []  # the old blank still reads as "?"
+    scorer.turn(1)                                                  # misread: a new photo, the move is undone first
+    assert scorer.blanks is None and scorer.game.board[8, 7] == "D" and scorer.game.history[-1][0] == "Bob"
+    moves = game.load_record(scorer.folder)["moves"]
+    assert [m["undone"] for m in moves] == [False, True, False]
+
+
+def test_time_out_takes_back_a_move_waiting_for_its_blanks(tmp_path):
+    board = board_with((7, 6, "K"), (7, 7, "?"), (7, 8, "T"))
+    (tmp_path / "1.jpg").write_bytes(b"")
+    scorer = clock.Scorer(["Ann", "Bob"], tmp_path, lambda path: board)
+    scorer.turn(0)
+    scorer.time_out(0)
+    assert scorer.blanks is None and (scorer.game.board == game.empty_board()).all()
+    assert scorer.game.scores == {"Ann": 0, "Bob": 0}
+
+
+def test_blanks_are_posted(tmp_path):
+    board = board_with((7, 6, "K"), (7, 7, "?"), (7, 8, "T"))
+    (tmp_path / "1.jpg").write_bytes(b"")
+    scorer = clock.Scorer(["Ann", "Bob"], tmp_path, lambda path: board)
+    server = clock.make_server(["Ann", "Bob"], 25, scorer=scorer)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}/"
+    try:
+        turn = post(url + "turn", {"turn": 0, "player": "Ann", "used": 5, "left": 100})
+        assert turn["blanks"]["cells"] == ["H8"] and "end" not in turn
+        assert "a letter is needed" in post(url + "blanks", {"turn": 0, "player": "Ann", "letters": {}})["text"]
+        done = post(url + "blanks", {"turn": 0, "player": "Ann", "letters": {"H8": "Ą"}})
+        assert done["text"].startswith("Ann: KąT") and "blanks" not in done
+    finally:
+        server.shutdown()
+        server.server_close()

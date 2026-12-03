@@ -297,7 +297,7 @@ python -m scrabble.words KOT KOTX "K?T"      # allowed / not allowed / unchecked
 
 - **Cache.** Every answer is kept in `dataset/words.json` (gitignored), so a word is fetched only once; the clock and the game preview share it.
 - **No answer.** A word that got no answer within 5 seconds (no internet, the site is slow) is **unchecked**, not wrong, and is not cached; it is asked again next time.
-- **Blanks.** The reader doesn't know which letter a blank stands for, so a word with one blank is allowed if some letter in its place makes an allowed word (32 look-ups the first time). A word with two blanks is left unchecked.
+- **Blanks.** On the clock the player says which letter every blank stands for (see [Blanks](#blanks)), and the word is checked with that letter, as PFS 4.7.9 wants. Only where no letter was given (photos replayed without the clock's record) a word with one blank is allowed if some letter in its place makes an allowed word (32 look-ups the first time), and a word with two blanks is left unchecked.
 
 **When words are checked.** As in the PFS rules (4.7, 4.8), a move with a word that is not allowed stands unless the next player challenges it. On the clock, the next player presses **C** ("Sprawdzam") before ending their own turn; all the words of the move are checked (4.7.6):
 - a word is not allowed: the move is taken back as a loss (4.8.1, 3.2.3). The mover takes the tiles off the board, scores 0 for it, and the bag and racks are counted as before the move. The clock goes on with the challenger's time;
@@ -333,6 +333,8 @@ It opens in the browser at http://localhost:8501; stop it with Ctrl+C in the ter
 - under it all, **All moves**: a table of every move with its status, words, points and the running totals. The shown move is highlighted; tick a row's checkbox to jump to that move.
 
 If a move is refused (for example 8 new tiles at once, tiles not in one line, or a misread tile far from the others), the reason is shown and the turn stays with the same player. The tiles read in that photo but not counted are drawn on the board with a dashed red frame, so you can see what went wrong. **Accept this board anyway (0 points)** puts its tiles on the board for no points, so the rest of the game still counts; **Undo accepting this board** reverses it.
+
+A blank given a letter on the clock shows that letter misty, in a pale tile with a dashed frame, on the board and in the word cards; in a word's name it is underlined with a dashed line. A photo whose move was undone on the clock (misread and taken again) is shown as **Taken back** and doesn't count.
 
 A move challenged on the clock and taken back is shown as **Loss · challenged**: its word cards say which word was not allowed, its tiles are drawn with a dashed red frame (they are off the board again), and the scores don't count it. In the **All moves** table a word that is not allowed is marked ✗.
 
@@ -375,6 +377,7 @@ When a player's time runs out (the clock reaches 0:00), they make no more moves 
 | Key | Action |
 |---|---|
 | X | end the turn as an exchange (not a pause) |
+| A–Ż, click | after a move with a blank: the blank's letter (see [Blanks](#blanks)) |
 | C | challenge the previous player's move ("Sprawdzam"): its words are checked, see [Checking words](#checking-words) |
 | S | after a refused move: count it as a loss |
 | Enter / Space | after a refused move: it was misread, take a new photo |
@@ -382,6 +385,16 @@ When a player's time runs out (the clock reaches 0:00), they make no more moves 
 **A refused move** (tiles not in one line, not touching the others, the first move off the centre, ...). The clock learns it only after the board is read, when the next player's time is already running. So the clock goes back to the moment it was pressed: the next player gets back the time used meanwhile, the turn is the mover's again and the clock stops, showing why. Then:
 - **S**: the move really is wrong. By PFS 3.2.3 that is a loss: the player takes the tiles back, scores 0, and the next player's time runs;
 - **Enter**: the photo was misread (a hand over the board, a tile lying across a line). Put it right and press Enter: a new photo is taken and scored for the same player.
+
+### Blanks
+
+A blank scores 0, but by PFS 4.2.1 the player must say which letter it stands for before stopping the clock, so a move with a new blank is not finished until they have. The photo is taken at the press, so the clock learns about the blank only after the board is read; then it goes back to the mover (the next player gets back the time used meanwhile) with **the mover's time running**, and a form asks for the letter of every new blank:
+- the move's words are shown with the blanks as pale tiles with a dashed frame; the green frame is the blank being filled in;
+- click a letter, or type it (Polish letters too, e.g. AltGr+A for Ą); the next blank is picked by itself. A click on a blank, or ← →, picks another one; Backspace clears;
+- **Enter** (or **Confirm**) finishes the move and passes the turn on. Nothing else works until then: Enter, X, P and C are blocked, and the turn can't be ended without the letters;
+- **Misread: new photo**: a letter was read as a blank (the reader takes a tile whose letter it can't find for a blank). The move is undone and a new photo taken, as with Enter after a refused move.
+
+If the player's time runs out while the form is open, the move is taken back (PFS 6.2.2). The letters go into `game.json` (`"blanks": {"H8": "D"}`), and an undone move is marked `"undone"`. On the board the game keeps a blank's letter in lower case, as the score sheet does (`MÓdL`): the word reads and is checked with it, and the tile still scores 0. In the game preview such a tile has a misty letter and a dashed frame.
 
 The refused photo stays in the game folder, marked in `game.json` as refused (and as a loss after S). If a turn was ended again before the answer came, the clock can't tell whose time to give back, so it only shows the reason.
 
@@ -399,7 +412,7 @@ Mount the camera above the board, looking down or slightly at an angle, so the w
 
 **Phone as the camera.** Browsers give a page the camera only on `localhost` or over https, so the clock also serves its pages over https on port 8643, open to the local network; the terminal and the clock show the address (`Phone: https://192.168.x.y:8643/camera`). Connect the phone to the same Wi-Fi and open that address. The certificate is self-signed (made with openssl in `.cert/`, one per IP address of the computer), so the phone warns the first time: choose to continue anyway (Chrome: *Advanced → Proceed*; Safari: *Show details → visit this website*). If the phone can't reach the page at all, the firewall blocks the port: `sudo ufw allow 8643/tcp`.
 
-Each game gets its own folder, `<date and time>/` inside `--games DIR` (default `dataset/camera/`), made when the game starts; a reset of the clock starts a new folder (one without photos is removed). It holds the photos `001.jpg`, `002.jpg`, ... and `game.json`, the clock's record of the game: the players, for each photo who played it, whether its move was refused, counted as a loss, challenged and taken back, or accepted for 0 points, and at the end why the game ended and the points left on each rack.
+Each game gets its own folder, `<date and time>/` inside `--games DIR` (default `dataset/camera/`), made when the game starts; a reset of the clock starts a new folder (one without photos is removed). It holds the photos `001.jpg`, `002.jpg`, ... and `game.json`, the clock's record of the game: the players, for each photo who played it, whether its move was refused, counted as a loss, challenged and taken back, undone (a misread photo taken again) or accepted for 0 points, the letters given to its blanks, and at the end why the game ended and the points left on each rack.
 
 **Game preview.** The clock starts the test app with **Follow the clock's game** on: it shows the newest game in `dataset/camera/` and jumps to the newest move by itself after every move (it looks every 2 s). A game is replayed as the clock scored it: the players and who played each photo come from `game.json`, not from the sidebar or the order of the photos, so a pass without a photo doesn't shift the turns. Turn the switch off to pick any folder, e.g. an older game; in `./start app` it is off unless the address has `?game=live`. The folders are also new training data.
 

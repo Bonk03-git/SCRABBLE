@@ -1,7 +1,9 @@
 """Game logic: find the move between two read boards and score it.
 
 A board is a CELLS x CELLS grid of tile symbols ('.' = empty, '?' = blank), as returned by
-scrabble.ocr.read_board. A blank always scores 0 (which letter it stands for is not asked).
+scrabble.ocr.read_board. A blank always scores 0. The player says which letter it stands for (PFS
+4.2.1, Game.define); the game's board then holds that letter in lower case, as a blank's letter is
+written in the score sheet, so words read with it ("MÓdL") and it still scores 0.
 Words are checked against the dictionary (scrabble.words) only when a player challenges a move,
 as in PFS 4.7: a move with a word that is not allowed stands unless the next player challenges
 it before their turn ends, and then it is taken back as a loss (Game.take_back, PFS 4.8.1, 3.2.3).
@@ -38,7 +40,7 @@ from pathlib import Path
 import numpy as np
 
 from scrabble.board import CELLS
-from scrabble.tiles import BLANK, EMPTY, TILE_COUNTS, cell_name
+from scrabble.tiles import BLANK, EMPTY, ROW_NAMES, TILE_COUNTS, cell_name
 
 # Polish tile values; a blank is worth 0.
 VALUES = {
@@ -121,6 +123,25 @@ class Move:
         return sum(w.score for w in self.words) + (BINGO if self.bingo else 0)
 
 
+def value(symbol):
+    """Points of a tile: a blank (undefined '?', or the lower-case letter it was given) scores 0."""
+    return 0 if symbol == BLANK or symbol.islower() else VALUES[symbol]
+
+
+def as_read(board):
+    """`board` as the reader sees it: a blank given a letter is a blank again."""
+    board = np.asarray(board)
+    return np.where(np.char.islower(board.astype(str)), BLANK, board)
+
+
+def cell_of(name):
+    """(row, col) of a board coordinate such as "H8"."""
+    row, col = ROW_NAMES.index(name[0].upper()), int(name[1:]) - 1
+    if not 0 <= col < CELLS:
+        raise ValueError(f"no such cell: {name}")
+    return row, col
+
+
 def parse(rows):
     """Board from 15 strings, one per row, e.g. for tests."""
     board = np.array([list(r) for r in rows])
@@ -179,7 +200,7 @@ def word_through(board, r, c, dr, dc):
 
 def word_letters(board, cells, new):
     """The letters of a word; premium squares count only under the tiles placed in this move."""
-    return [Letter(str(board[r, c]), (r, c), VALUES[board[r, c]],
+    return [Letter(str(board[r, c]), (r, c), value(str(board[r, c])),
                    PREMIUMS[r][c].strip(".") if (r, c) in new else "", (r, c) in new) for r, c in cells]
 
 
@@ -261,7 +282,7 @@ class Game:
         board = np.asarray(board)
         before = self.state()
         old = self.board != EMPTY
-        self.misread = [cell_name(r * CELLS + c) for r, c in zip(*np.nonzero(old & (board != self.board)))]
+        self.misread = [cell_name(r * CELLS + c) for r, c in zip(*np.nonzero(old & (board != as_read(self.board))))]
         seen, self.ignored = drop_isolated(np.where(old, self.board, board),
                                            [CENTRE] + [(int(r), int(c)) for r, c in zip(*np.nonzero(old))])
         try:
@@ -295,16 +316,43 @@ class Game:
     def state(self):
         return copy.deepcopy({k: v for k, v in vars(self).items() if k != "before"})
 
-    def take_back(self):
-        """The last move was challenged and has a word that is not allowed (PFS 4.8.1): the game goes
-        back to before it, and it counts as the mover's loss (3.2.3). Returns the mover and the move."""
+    def undo(self):
+        """Go back to before the last move, as if it was never played (a misread photo taken again, or
+        a move still in progress when the player's time ran out). Returns the mover and the move."""
         if self.before is None:
             raise ValueError("no move to take back")
         player, move = self.history[-1]
         vars(self).update(self.before)
         self.before = None
+        return player, move
+
+    def take_back(self):
+        """The last move was challenged and has a word that is not allowed (PFS 4.8.1): the game goes
+        back to before it, and it counts as the mover's loss (3.2.3). Returns the mover and the move."""
+        player, move = self.undo()
         self.lose()
         return player, move
+
+    def define(self, letters):
+        """The letters the blanks of the last move stand for (PFS 4.2.1), as {(row, col): letter}; the
+        move's words then read with them. Returns the move."""
+        player, move = self.history[-1]
+        new = {(r, c) for r, c, symbol in (move.tiles if move else []) if symbol == BLANK}
+        if set(letters) != new:
+            raise ValueError("a letter is needed for every new blank, and only for them")
+        for (r, c), letter in letters.items():
+            letter = str(letter).upper()
+            if letter not in VALUES or letter == BLANK:
+                raise ValueError(f"not a letter: {letter}")
+            self.board[r, c] = letter.lower()
+        move.tiles = [(r, c, str(self.board[r, c])) for r, c, _ in move.tiles]
+        if self.before is not None:
+            try:                        # the same tiles and points, with the words spelled out
+                move = find_move(self.before["board"], self.board)
+                self.history[-1] = (player, move)
+            except MoveError:           # a refused move accepted for 0 points
+                pass
+        return move
 
     def lose(self):
         """The current player's move was wrong (PFS 3.2.3): their tiles go back on the rack, they score
@@ -345,7 +393,7 @@ class Game:
     def left_value(self):
         """Points of all the tiles not on the board yet (in the bag and on the racks)."""
         left = Counter({letter: count for letter, count in TILE_COUNTS})
-        left.subtract(Counter(self.board[self.board != EMPTY].tolist()))
+        left.subtract(Counter(as_read(self.board)[self.board != EMPTY].tolist()))
         return sum(VALUES[letter] * max(count, 0) for letter, count in left.items())
 
 
@@ -375,13 +423,16 @@ def describe(player, move, exchange=None):
 def load_record(folder):
     """The clock's record of the game in `folder`, or None:
     {"players": [names], "moves": [{"photo": name, "player": name, "forced": bool, "refused": bool, "loss": bool,
-    "exchange": bool, "challenged": bool}]},
+    "exchange": bool, "challenged": bool,
+    "undone": bool, "blanks": {cell: letter}}]},
     one move per photo in playing order; "forced" means the clock accepted a refused move for 0
     points, "refused" that the move was refused (and not forced), "loss" that the players then
     counted it as a loss (PFS 3.2.3; otherwise it was a misread and the same player's next photo
     follows), "exchange" that the player marked the turn as an exchange on the clock, "challenged"
 that the next player challenged the move and it had a word that is not allowed, so it was taken back
-as a loss (its "loss" is true too; older records lack the key). A finished game
+as a loss (its "loss" is true too), "undone" that its move was taken back without a loss (the photo
+was misread and taken again, or the player's time ran out before the move was finished), "blanks"
+the letters the player gave the move's blanks, e.g. {"H8": "D"}; older records lack these keys. A finished game
     also has "end": {"reason": OUT / PASSES / TIME, "player": who played out (or null),
     "left": {name: points on their rack}}."""
     path = Path(folder) / RECORD

@@ -8,8 +8,9 @@ allowed if any of them is (a page that is not found means the word is not in the
 Answers are kept in a cache file (WORDS_CACHE) so a word is fetched only once, and a game still
 works when the site is slow or there is no connection: a word that got no answer is unchecked
 (None), not wrong. A word with a blank ('?') is allowed if some letter in the blank's place makes
-an allowed word, as the reader doesn't know which letter the player gave the blank; a word with
-more blanks than MAX_BLANKS is left unchecked.
+an allowed word (on the clock the player gives every blank its letter, PFS 4.2.1, and the word then
+has that letter in lower case; '?' is left only where no letter was given); a word with more blanks
+than MAX_BLANKS is left unchecked.
 
 Usage:
   python -m scrabble.words WORD [...]
