@@ -5,8 +5,8 @@ How the system works, step by step: the datasets, the models, reading a board, s
 ## Pipeline overview
 
 ```
-photo ──► corner model ──► grid fit ──► top-down board ──► 15×15 cells ──► tile classifier ──► board
-        (scrabble/corners.py)  (scrabble/board.py)                        (scrabble/letters.py)
+photo ──► corner model ──► grid fit ──► top-down board ──► 15×15 cells ──► tile reader (OCR) ──► board
+        (scrabble/corners.py)  (scrabble/board.py)                        (scrabble/ocr.py)
 
 board before + board after ──► move and score (scrabble/game.py)
 
@@ -21,7 +21,8 @@ clock press ──► camera page photo ──► read the board ──► score
 | `scrabble/corners.py` | the corner model: training, evaluation, `predict_corners` |
 | `scrabble/board.py` | board corners → 15×15 grid, fitting it to the printed lines, top-down view and cells |
 | `scrabble/tiles.py` | tile layouts and the labelled cell dataset cut from their photos |
-| `scrabble/letters.py` | the tile classifier and the full photo → letters pipeline |
+| `scrabble/ocr.py` | the tile reader the game uses: tile colour, the letter's shape and EasyOCR |
+| `scrabble/letters.py` | the earlier tile reader, a trained ResNet18 classifier (kept for comparison) |
 | `scrabble/game.py` | finding and scoring moves, the bag, racks and end of the game |
 | `scrabble/clock.py` | the game clock server, scoring every turn |
 | `scrabble/camera_page.py` | the browser camera page that takes the photos |
@@ -248,7 +249,22 @@ Adds the 4 corners of the 15×15 cell grid to every label as `"grid"` (same orde
 
 The fit can't fix a grid more than about a cell off. `GRID_IN_BOARD` was measured mostly on one board, so on other board editions (for example the one with star-shaped premium squares) the grid can land on the wrong lines; check those photos on the sheets.
 
-## Training the tile classifier
+## Reading tiles with OCR
+
+`scrabble/ocr.py` reads the tiles without training on this board's tiles. `game.py`, `clock.py` and `app.py` use it. Each cell (a 64 px cell with 16 px of context around it) is read in three steps:
+
+1. **Tile or empty.** The share of cream pixels in the middle of the cell (HSV: hue 14–35, saturation 25–150, value ≥ 110). At least 35% makes it a tile. The board's squares (teal, salmon, red, blue) stay below that; a hue limit of 14 keeps the salmon premium squares and the centre star out.
+2. **The letter's shape.** Adaptive thresholding finds the dark strokes. The letter's body is the stroke-sized component (28–80% of a cell high) nearest the centre that doesn't run out of the crop. Small components just above it (dots, accents) and at its bottom (ogonki) are added. The value digit, the tile's edges and neighbouring tiles are left out. A tile with no such shape is a blank.
+3. **The letter.** The shape is drawn black on white, 48 px high, and EasyOCR's recognizer (the Polish model) reads it, limited to the 32 letters of the set. It is read twice, with white margins of 10 and 16 px on the sides, and the surer answer is kept: I (a lone bar) is only read with narrow margins, round letters like O read better with wide ones. Anything that isn't exactly one letter counts as a blank.
+
+```bash
+python -m scrabble.ocr evaluate [--per-class N]   # accuracy on the labelled cells in dataset/tiles/cells
+python -m scrabble.ocr predict test_photos        # read boards in photos (a folder or a single file)
+```
+
+EasyOCR downloads its weights (about 100 MB) to `~/.EasyOCR/` on first use. It is installed with `pip install --no-deps easyocr==1.7.2` (`./start` does this when it creates `.venv`), because its own requirement, `opencv-python-headless`, would replace `opencv-python` and its windows. Its other dependencies are in `requirements.txt`.
+
+## Training the tile classifier (earlier reader)
 
 `scrabble/letters.py` trains a ResNet18 (no YOLO) that tells which tile is in a cell: one of the 32 letters, a blank, or nothing. It uses the cells cut by `python -m scrabble.tiles extract`. Validation uses whole photos the network never saw.
 
@@ -261,7 +277,7 @@ Each epoch prints the validation accuracy and the most common mistakes, e.g. `W-
 
 ## Scoring moves
 
-`scrabble/game.py` compares the board before and after a move and scores it like a referee would: the new tiles must lie in one row or column without gaps and touch the tiles already on the board (the first move must cover the centre square). Each word made counts, cross words included; premium squares count only under the tiles placed in this move, and playing all 7 tiles adds 50. Words are not checked against a dictionary yet, and a blank always scores 0.
+`scrabble/game.py` compares the board before and after a move and scores it like a referee would: the new tiles must lie in one row or column without gaps and touch the tiles already on the board (the first move must cover the centre square). Each word made counts, cross words included; premium squares count only under the tiles placed in this move, and playing all 7 tiles adds 50. A blank always scores 0. Words are checked against a dictionary only when a player challenges a move on the clock (see [Checking words](#checking-words)).
 
 ```bash
 python -m scrabble.game path/to/photos --players Ala Ola
@@ -270,6 +286,25 @@ python -m scrabble.game path/to/photos --players Ala Ola
 The photos, sorted by name (`2.jpg` before `10.jpg`), must show the board after each move, starting with the first one. Every photo prints who played, the words with their scores and the move's total; a photo without new tiles counts as a pass or an exchange, and a photo that is not a legal move is skipped with the reason. The totals are printed at the end.
 
 Tiles never move once played, so the game remembers the tiles it has accepted and looks for new tiles only on empty cells. If a later photo reads an old tile differently (a misread, or a grid that slid a little), the old tile is kept and the cell is reported. On a real board every tile is linked to the centre square through tiles side by side, so a tile read apart from the others (a premium square or a tile beside the board read as a tile) is ignored and reported too. `--corner-model PATH` picks another corner model (default: `models/corners.pt`). `--accept-refused` puts the tiles of a refused move on the board for 0 points instead of skipping the photo (like the button in the test app), and `--no-fit` turns off fitting the grid to the board lines. The test app below shows the same game with the full score breakdown.
+
+## Checking words
+
+`scrabble/words.py` checks words against the dictionary of word games on [sjp.pl](https://sjp.pl), which follows the OSPS used in Polish tournaments (PFS 4.7.9). It asks `https://sjp.pl/<word>`: the page lists every meaning of the word with its own verdict, "dopuszczalne w grach" (allowed in games) or "niedopuszczalne w grach", and the word is allowed if any meaning is; a page that is not found means the word is not in the dictionary.
+
+```bash
+python -m scrabble.words KOT KOTX "K?T"      # allowed / not allowed / unchecked
+```
+
+- **Cache.** Every answer is kept in `dataset/words.json` (gitignored), so a word is fetched only once; the clock and the game preview share it.
+- **No answer.** A word that got no answer within 5 seconds (no internet, the site is slow) is **unchecked**, not wrong, and is not cached; it is asked again next time.
+- **Blanks.** On the clock the player says which letter every blank stands for (see [Blanks](#blanks)), and the word is checked with that letter, as PFS 4.7.9 wants. Only where no letter was given (photos replayed without the clock's record) a word with one blank is allowed if some letter in its place makes an allowed word (32 look-ups the first time), and a word with two blanks is left unchecked.
+
+**When words are checked.** As in the PFS rules (4.7, 4.8), a move with a word that is not allowed stands unless the next player challenges it. On the clock, the next player presses **C** ("Sprawdzam") before ending their own turn; all the words of the move are checked (4.7.6):
+- a word is not allowed: the move is taken back as a loss (4.8.1, 3.2.3). The mover takes the tiles off the board, scores 0 for it, and the bag and racks are counted as before the move. The clock goes on with the challenger's time;
+- every word is allowed: nothing changes (4.8.3). A move can be challenged only once (4.7.5);
+- the dictionary couldn't answer: the clock says so, and C asks again.
+
+The clock never says whether a word is allowed before it is challenged, so it doesn't tell the next player whether to challenge. The move's words are looked up in the background as soon as it is scored, so the answer is usually ready when C is pressed. The game preview, on the other hand, shows every word's verdict (see below).
 
 ## Test app
 
@@ -280,7 +315,7 @@ A simple local web app shows what the system reads and how it scores, so you can
 python -m streamlit run scrabble/app.py    # Windows (in the activated .venv)
 ```
 
-It opens in the browser at http://localhost:8501; stop it with Ctrl+C in the terminal. It needs both models (`models/corners*.pt` and `models/letters.pt`, see the training sections above).
+It opens in the browser at http://localhost:8501; stop it with Ctrl+C in the terminal. It needs a corner model (`models/corners*.pt`, see the training sections above); tiles are read with OCR (see "Reading tiles with OCR").
 
 **Sidebar.** It opens on the **Game** view, the `corners.pt` corner model and the `test_photos/gameplay/1` folder (the first sample game; `test_photos/gameplay/2` is the second). You can change:
 - the view: **Game** or **Single photo**;
@@ -294,10 +329,14 @@ It opens in the browser at http://localhost:8501; stop it with Ctrl+C in the ter
 - a card for every player with their total and the points just scored; the player who made the move is framed, and the leader is marked with a ★;
 - the digital board (tab **Board**). Premium squares are coloured and named as on the real board: **TW** triple word (red), **DW** double word (pink, the centre ★ too), **TL** triple letter (dark blue), **DL** double letter (light blue). The tiles of this move are yellow with an orange frame, and a small badge on a tile shows the premium square under it. Tiles already on the board that belong to this move's words have a yellow frame. A red frame marks an old tile that this photo read differently; the game keeps the old one. The legend under the board lists only what the board shows;
 - the photo with the detected corners and grid (tab **Photo**) and the rectified board with the read tiles (tab **Top-down view**);
-- on the right, who played and a card for every word made, main word and cross words. It shows each tile with its value, the premium square it used (a premium counts only under a tile placed in this move; old tiles are marked "on board"), and the sum, for example `1×2 + 2 + 2 + 3 + 3×2 + 5 + 2×2 = 24`, then `× 2 (double word) = …` when a word premium was covered. Below it is the move's total, with +50 when all 7 tiles were played;
+- on the right, who played and a card for every word made, main word and cross words. It shows each tile with its value, the premium square it used (a premium counts only under a tile placed in this move; old tiles are marked "on board"), and the sum, for example `1×2 + 2 + 2 + 3 + 3×2 + 5 + 2×2 = 24`, then `× 2 (double word) = …` when a word premium was covered. Each card also says whether the dictionary allows the word: **allowed**, **not allowed** or **unchecked** (see [Checking words](#checking-words)); a scored move with a word that is not allowed gets a warning above the cards. Below it is the move's total, with +50 when all 7 tiles were played;
 - under it all, **All moves**: a table of every move with its status, words, points and the running totals. The shown move is highlighted; tick a row's checkbox to jump to that move.
 
 If a move is refused (for example 8 new tiles at once, tiles not in one line, or a misread tile far from the others), the reason is shown and the turn stays with the same player. The tiles read in that photo but not counted are drawn on the board with a dashed red frame, so you can see what went wrong. **Accept this board anyway (0 points)** puts its tiles on the board for no points, so the rest of the game still counts; **Undo accepting this board** reverses it.
+
+A blank given a letter on the clock shows that letter misty, in a pale tile with a dashed frame, on the board and in the word cards; in a word's name it is underlined with a dashed line. A photo whose move was undone on the clock (misread and taken again) is shown as **Taken back** and doesn't count.
+
+A move challenged on the clock and taken back is shown as **Loss · challenged**: its word cards say which word was not allowed, its tiles are drawn with a dashed red frame (they are off the board again), and the scores don't count it. In the **All moves** table a word that is not allowed is marked ✗.
 
 **Single photo view.** One photo at a time (tiles apart from the others are left out and listed under the photo, as in the game): the number of tiles read, the number of unsure tiles and the weakest corner confidence (hover over the ⓘ for all four), the digital board (hover over a tile to see how sure the network is; unsure tiles have red letters and a red dot), the photo with the detected corners and grid, the rectified board with the read tiles (red = unsure), the list of unsure tiles and the board as text.
 
@@ -338,12 +377,24 @@ When a player's time runs out (the clock reaches 0:00), they make no more moves 
 | Key | Action |
 |---|---|
 | X | end the turn as an exchange (not a pause) |
+| A–Ż, click | after a move with a blank: the blank's letter (see [Blanks](#blanks)) |
+| C | challenge the previous player's move ("Sprawdzam"): its words are checked, see [Checking words](#checking-words) |
 | S | after a refused move: count it as a loss |
 | Enter / Space | after a refused move: it was misread, take a new photo |
 
 **A refused move** (tiles not in one line, not touching the others, the first move off the centre, ...). The clock learns it only after the board is read, when the next player's time is already running. So the clock goes back to the moment it was pressed: the next player gets back the time used meanwhile, the turn is the mover's again and the clock stops, showing why. Then:
 - **S**: the move really is wrong. By PFS 3.2.3 that is a loss: the player takes the tiles back, scores 0, and the next player's time runs;
 - **Enter**: the photo was misread (a hand over the board, a tile lying across a line). Put it right and press Enter: a new photo is taken and scored for the same player.
+
+### Blanks
+
+A blank scores 0, but by PFS 4.2.1 the player must say which letter it stands for before stopping the clock, so a move with a new blank is not finished until they have. The photo is taken at the press, so the clock learns about the blank only after the board is read; then it goes back to the mover (the next player gets back the time used meanwhile) with **the mover's time running**, and a form asks for the letter of every new blank:
+- the move's words are shown with the blanks as pale tiles with a dashed frame; the green frame is the blank being filled in;
+- click a letter, or type it (Polish letters too, e.g. AltGr+A for Ą); the next blank is picked by itself. A click on a blank, or ← →, picks another one; Backspace clears;
+- **Enter** (or **Confirm**) finishes the move and passes the turn on. Nothing else works until then: Enter, X, P and C are blocked, and the turn can't be ended without the letters;
+- **Misread: new photo**: a letter was read as a blank (the reader takes a tile whose letter it can't find for a blank). The move is undone and a new photo taken, as with Enter after a refused move.
+
+If the player's time runs out while the form is open, the move is taken back (PFS 6.2.2). The letters go into `game.json` (`"blanks": {"H8": "D"}`), and an undone move is marked `"undone"`. On the board the game keeps a blank's letter in lower case, as the score sheet does (`MÓdL`): the word reads and is checked with it, and the tile still scores 0. In the game preview such a tile has a misty letter and a dashed frame.
 
 The refused photo stays in the game folder, marked in `game.json` as refused (and as a loss after S). If a turn was ended again before the answer came, the clock can't tell whose time to give back, so it only shows the reason.
 
@@ -361,7 +412,7 @@ Mount the camera above the board, looking down or slightly at an angle, so the w
 
 **Phone as the camera.** Browsers give a page the camera only on `localhost` or over https, so the clock also serves its pages over https on port 8643, open to the local network; the terminal and the clock show the address (`Phone: https://192.168.x.y:8643/camera`). Connect the phone to the same Wi-Fi and open that address. The certificate is self-signed (made with openssl in `.cert/`, one per IP address of the computer), so the phone warns the first time: choose to continue anyway (Chrome: *Advanced → Proceed*; Safari: *Show details → visit this website*). If the phone can't reach the page at all, the firewall blocks the port: `sudo ufw allow 8643/tcp`.
 
-Each game gets its own folder, `<date and time>/` inside `--games DIR` (default `dataset/camera/`), made when the game starts; a reset of the clock starts a new folder (one without photos is removed). It holds the photos `001.jpg`, `002.jpg`, ... and `game.json`, the clock's record of the game: the players, for each photo who played it, whether its move was refused, counted as a loss or accepted for 0 points, and at the end why the game ended and the points left on each rack.
+Each game gets its own folder, `<date and time>/` inside `--games DIR` (default `dataset/camera/`), made when the game starts; a reset of the clock starts a new folder (one without photos is removed). It holds the photos `001.jpg`, `002.jpg`, ... and `game.json`, the clock's record of the game: the players, for each photo who played it, whether its move was refused, counted as a loss, challenged and taken back, undone (a misread photo taken again) or accepted for 0 points, the letters given to its blanks, and at the end why the game ended and the points left on each rack.
 
 **Game preview.** The clock starts the test app with **Follow the clock's game** on: it shows the newest game in `dataset/camera/` and jumps to the newest move by itself after every move (it looks every 2 s). A game is replayed as the clock scored it: the players and who played each photo come from `game.json`, not from the sidebar or the order of the photos, so a pass without a photo doesn't shift the turns. Turn the switch off to pick any folder, e.g. an older game; in `./start app` it is off unless the address has `?game=live`. The folders are also new training data.
 
@@ -379,6 +430,18 @@ Measured on 2026-10-26, after retraining both models on the CPU (no GPU; about 3
 | the earlier model (board corners, grid from `GRID_IN_BOARD`) | 2.6% | 2.5% | 5.3% | 0 |
 
 The earlier model was trained with a different validation split, so some of these photos were among its training photos and its numbers are a bit too good. The new model's one miss (15.2%, about 2 cells) is a WhatsApp photo (`WhatsApp Image 2026-10-24 at 14.15.08 (5).jpeg`). The earlier model can't be used with the current code: `predict_corners` expects grid corners from the network.
+
+**OCR tile reader** (`scrabble/ocr.py`, measured on 2026-12-03, about 3–5 ms per cell on the CPU):
+
+| | OCR reader | ResNet18 classifier |
+|---|---|---|
+| all 13 275 labelled layout cells (`python -m scrabble.ocr evaluate`) | 98.7% | 100% on held-out photos (the rest are its training data) |
+| `test_photos/gameplay/1/`: moves scored correctly | **13 of 13** (111 : 90) | 13 of 13 |
+| `test_photos/gameplay/2/`: moves scored correctly | **18 of 18** (173 : 202) | 18 of 18 |
+| `test_photos/gameplay/2/`: old tiles read differently later | **0** | 1 (A10, I read as T) |
+| the centre star on the 5 empty boards in `test_photos/` | **empty on all 5** | read as K on 2 |
+
+On the layout cells, almost every mistake is a letter read as a blank (no letter shape found or nothing recognised, most often A, Y, E, I and W); a letter read as another letter is rare. Across all `test_photos/` (1565 tiles) the two readers disagree on 12 cells: 3 are the ResNet's mistakes above, 3 are a tile lying loose across cell borders, and 6 are the OCR reader's mistakes, all in one series of `test_photos/words/` photos with strong glare: washed-out K, R and Ż read as blanks, and glare-white empty cells taken for tiles. Glare is its main weakness; the cream test and the thresholds are tuned to this board and its cream tiles.
 
 **Tile classifier** (59 photos of the 6 tile layouts, 15 epochs): 100% of cells correct on the 9 held-out layout photos. On the 5 empty boards in `test_photos/`, 3 read empty; on the other 2 the centre star is read as K, but only with 20–24% confidence, so it is marked unsure.
 
