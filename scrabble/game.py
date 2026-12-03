@@ -1,8 +1,10 @@
 """Game logic: find the move between two read boards and score it.
 
 A board is a CELLS x CELLS grid of tile symbols ('.' = empty, '?' = blank), as returned by
-scrabble.ocr.read_board. Words are not checked against a dictionary yet, and a blank
-always scores 0 (which letter it stands for is not asked).
+scrabble.ocr.read_board. A blank always scores 0 (which letter it stands for is not asked).
+Words are checked against the dictionary (scrabble.words) only when a player challenges a move,
+as in PFS 4.7: a move with a word that is not allowed stands unless the next player challenges
+it before their turn ends, and then it is taken back as a loss (Game.take_back, PFS 4.8.1, 3.2.3).
 
 Usage:
   python -m scrabble.game PHOTOS_DIR [--players NAME ...]
@@ -26,6 +28,7 @@ points. The grid is fitted to the board's printed lines unless --no-fit.
 """
 
 import argparse
+import copy
 import json
 import re
 from collections import Counter
@@ -244,6 +247,7 @@ class Game:
         self.passes = 0             # pauses and losses in a row (turns without new tiles that were not exchanges)
         self.losses = 0             # losses among them
         self.timed_out = set()      # players whose time ran out: they make no more moves
+        self.before = None          # the state before the last move, while it can still be taken back
 
     @property
     def player(self):
@@ -255,6 +259,7 @@ class Game:
         the new tiles are accepted anyway, for 0 points (players broke a rule, or a misread).
         A turn without new tiles is a pause, unless `exchange` says the player exchanged tiles."""
         board = np.asarray(board)
+        before = self.state()
         old = self.board != EMPTY
         self.misread = [cell_name(r * CELLS + c) for r, c in zip(*np.nonzero(old & (board != self.board)))]
         seen, self.ignored = drop_isolated(np.where(old, self.board, board),
@@ -276,18 +281,36 @@ class Game:
             self.racks[player] += drawn - played
             self.bag -= drawn
             self.passes = self.losses = 0
+            self.before = before
         elif exchange:
             self.passes = self.losses = 0
         else:
             self.passes += 1
+        if move is None:
+            self.before = None
         self.history.append((player, move))
         self.turn += 1
+        return player, move
+
+    def state(self):
+        return copy.deepcopy({k: v for k, v in vars(self).items() if k != "before"})
+
+    def take_back(self):
+        """The last move was challenged and has a word that is not allowed (PFS 4.8.1): the game goes
+        back to before it, and it counts as the mover's loss (3.2.3). Returns the mover and the move."""
+        if self.before is None:
+            raise ValueError("no move to take back")
+        player, move = self.history[-1]
+        vars(self).update(self.before)
+        self.before = None
+        self.lose()
         return player, move
 
     def lose(self):
         """The current player's move was wrong (PFS 3.2.3): their tiles go back on the rack, they score
         0 and the turn passes on. Nothing on the board changes, as a refused move never got on it."""
         player = self.player
+        self.before = None
         self.passes += 1
         self.losses += 1
         self.misread, self.ignored = [], []
@@ -300,6 +323,7 @@ class Game:
         """`player`'s time ran out: they make no more moves, and the pauses are counted anew among
         the players still playing."""
         self.timed_out.add(player)
+        self.before = None
         self.passes = self.losses = 0
 
     def end(self):
@@ -351,11 +375,13 @@ def describe(player, move, exchange=None):
 def load_record(folder):
     """The clock's record of the game in `folder`, or None:
     {"players": [names], "moves": [{"photo": name, "player": name, "forced": bool, "refused": bool, "loss": bool,
-    "exchange": bool}]},
+    "exchange": bool, "challenged": bool}]},
     one move per photo in playing order; "forced" means the clock accepted a refused move for 0
     points, "refused" that the move was refused (and not forced), "loss" that the players then
     counted it as a loss (PFS 3.2.3; otherwise it was a misread and the same player's next photo
-    follows), "exchange" that the player marked the turn as an exchange on the clock. A finished game
+    follows), "exchange" that the player marked the turn as an exchange on the clock, "challenged"
+that the next player challenged the move and it had a word that is not allowed, so it was taken back
+as a loss (its "loss" is true too; older records lack the key). A finished game
     also has "end": {"reason": OUT / PASSES / TIME, "player": who played out (or null),
     "left": {name: points on their rack}}."""
     path = Path(folder) / RECORD

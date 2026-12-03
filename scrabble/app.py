@@ -6,8 +6,10 @@ Usage (from the repository root):
 
 Game (the default, on test_photos/gameplay/1): photos of the board after each move, in name order
 (2 before 10). Step through the moves and see who played which words, how every word's points
-were counted (tile values, premium squares) and the running totals. A refused move can be
-accepted anyway (its tiles go on the board for 0 points).
+were counted (tile values, premium squares) and the running totals. Every word shows whether the
+dictionary of word games on sjp.pl allows it (scrabble.words; answers are cached in
+dataset/words.json), and a move the clock's players challenged and took back is shown as a loss.
+A refused move can be accepted anyway (its tiles go on the board for 0 points).
 Single photo: one photo at a time, with the detected corners and grid, the rectified board with
 the read tiles (unsure ones in red) and the board as a clean digital grid.
 
@@ -35,6 +37,7 @@ from scrabble.corners import draw, fit, load_model as load_corner_model, predict
 from scrabble.game import (BINGO, LETTER_BONUS, OUT, PREMIUMS, RACK, RECORD, VALUES, WORD_BONUS, Game, MoveError,
                            drop_isolated, end_text, final_scores, load_record, natural_key)
 from scrabble.ocr import draw_read, load_model, read_board
+from scrabble.words import Dictionary
 from scrabble.tiles import EMPTY, ROW_NAMES, CELL_PX
 
 PHOTOS_ROOT = Path("test_photos")
@@ -127,6 +130,10 @@ CSS = """
 .card .word {font-size: 19px; font-weight: 800; letter-spacing: .08em; color: #2b2a26}
 .card .where {font-size: 12px; color: #8a8170}
 .card .score {margin-left: auto; font-size: 22px; font-weight: 800; color: #17695d}
+.card .verdict {font-size: 11px; font-weight: 700; padding: 1px 8px; border-radius: 99px; white-space: nowrap}
+.card .verdict.yes {background: #dff3e6; color: #17693f}
+.card .verdict.no {background: #fde3e1; color: #a3231b}
+.card .verdict.unknown {background: #ece7dc; color: #5c5547}
 .card .tiles {display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-start}
 .card .t {width: 44px; text-align: center}
 .card .face {position: relative; height: 40px; line-height: 40px; border-radius: 5px; font-size: 21px; font-weight: 800;
@@ -154,6 +161,11 @@ CSS = """
 @st.cache_resource
 def models(corner_path):
     return load_corner_model(corner_path), load_model()
+
+
+@st.cache_resource
+def dictionary():
+    return Dictionary()
 
 
 @st.cache_data(max_entries=300, show_spinner=False)
@@ -245,8 +257,14 @@ def legend_html(*states):
     return f'<div class="legend">{"".join(items)}</div>'
 
 
-def word_card(word):
-    """How one word's points add up: every tile's value, the premium squares it used, the total."""
+VERDICTS = {True: ("yes", "allowed", "sjp.pl allows it in word games"),
+            False: ("no", "not allowed", "sjp.pl does not allow it in word games"),
+            None: ("unknown", "unchecked", "no answer from sjp.pl, or too many blanks")}
+
+
+def word_card(word, allowed=None):
+    """How one word's points add up: every tile's value, the premium squares it used, the total;
+    and whether the dictionary allows the word (`allowed`: True, False or None for unchecked)."""
     tiles, parts = [], []
     for l in word.letters:
         face = "new" if l.new else "old"
@@ -261,13 +279,16 @@ def word_card(word):
     if word_premiums:
         text += f", × {word.multiplier} ({' and '.join(word_premiums)}) = {word.score}"
     direction = "across" if word.across else "down"
+    cls, verdict, why = VERDICTS[allowed]
     return (f'<div class="card"><div class="title"><span class="word">{html.escape(word.text)}</span>'
-            f'<span class="where">{word.start} {direction}</span><span class="score">{word.score}</span></div>'
+            f'<span class="where">{word.start} {direction}</span>'
+            f'<span class="verdict {cls}" title="{why}">{verdict}</span><span class="score">{word.score}</span></div>'
             f'<div class="tiles">{"".join(tiles)}</div><div class="sum">{text}</div></div>')
 
 
-def score_html(player, move):
-    cards = "".join(word_card(w) for w in move.words)
+def score_html(player, move, verdict=None):
+    """`verdict`: {word text: allowed} from the dictionary."""
+    cards = "".join(word_card(w, (verdict or {}).get(w.text)) for w in move.words)
     bonus = f" + {BINGO} for playing all {RACK} tiles" if move.bingo else ""
     parts = " + ".join(str(w.score) for w in move.words) + bonus
     sum_ = f"{parts} = " if len(move.words) > 1 or bonus else ""
@@ -295,8 +316,9 @@ def players_html(players, colours, scores, before, played):
     return f'<div class="players">{"".join(cards)}</div>'
 
 
-def describe_words(move):
-    words = ", ".join(f"{w.text} {w.score}" for w in move.words)
+def describe_words(move, verdict=None):
+    """The move's words with their points; a word the dictionary doesn't allow is marked ✗."""
+    words = ", ".join(f"{w.text}{' ✗' if (verdict or {}).get(w.text) is False else ''} {w.score}" for w in move.words)
     return words + (f", +{BINGO} for all {RACK} tiles" if move.bingo else "")
 
 
@@ -503,7 +525,7 @@ def play_game(photos, reading, players, record=None):
         kind = ("Exchange" if recorded[name].get("exchange") else "Pause") if name in recorded else "Pass / exchange"
         step = {"name": name, "key": key, "result": result, "player": game.player, "move": None, "error": None,
                 "kind": kind,
-                "forced": None, "loss": False, "misread": [], "ignored": []}
+                "forced": None, "loss": False, "challenged": False, "misread": [], "ignored": []}
         if result is None:
             step["error"] = "can't open the photo"
         else:
@@ -522,9 +544,18 @@ def play_game(photos, reading, players, record=None):
             if not step["error"]:
                 step["move"] = game.history[-1][1]
                 step["misread"] = list(game.misread)
+                # The next player challenged it on the clock and a word was not allowed: taken back as a loss.
+                if step["move"] is not None and recorded.get(name, {}).get("challenged"):
+                    game.take_back()
+                    step["loss"] = step["challenged"] = True
         step["board"], step["scores"] = game.board.copy(), dict(game.scores)
         steps.append(step)
     progress.empty()
+    words = [w.text for s in steps if s["move"] for w in s["move"].words]
+    with st.spinner("Checking the words on sjp.pl..."):
+        verdict = dictionary().check(words) if words else {}
+    for s in steps:
+        s["verdict"] = {w.text: verdict[w.text] for w in s["move"].words} if s["move"] else {}
     return steps
 
 
@@ -545,7 +576,9 @@ def game_over(end, scores):
 def move_panel(step, k, steps, colours):
     """Who played the move and how it was scored, or why it was refused."""
     move, player = step["move"], step["player"]
-    if step["loss"]:
+    if step["challenged"]:
+        pill = '<span class="pill bad">Loss · challenged</span>'
+    elif step["loss"]:
         pill = '<span class="pill bad">Loss</span>'
     elif step["error"]:
         pill = '<span class="pill bad">Not counted</span>'
@@ -579,8 +612,18 @@ def move_panel(step, k, steps, colours):
     elif move is None:
         what = {"Exchange": "an exchange (marked on the clock)", "Pause": "a pause"}.get(step["kind"], "a pass or an exchange")
         st.info(f"No new tiles on the board: {what}. The turn moves on.", icon=":material/skip_next:")
+    elif step["challenged"]:
+        wrong = [w for w, allowed in step["verdict"].items() if allowed is False]
+        st.error(f"**Challenged on the clock:** {', '.join(wrong) or 'a word'} not allowed, so the move was taken "
+                 f"back as a loss: {player} took the tiles off the board for 0 points (PFS 4.8.1). "
+                 "Its tiles have a dashed red frame on the board.", icon=":material/gavel:")
+        st.html(score_html(player, move, step["verdict"]))
     else:
-        st.html(score_html(player, move))
+        wrong = [w for w, allowed in step["verdict"].items() if allowed is False]
+        if wrong:
+            st.warning(f"**Not allowed in word games:** {', '.join(wrong)}. The move stands unless the next player "
+                       "challenges it before ending their turn (PFS 4.7).", icon=":material/spellcheck:")
+        st.html(score_html(player, move, step["verdict"]))
     if step["misread"]:
         st.warning("These old tiles were read differently in this photo; the game kept the old ones: "
                    + ", ".join(step["misread"]), icon=":material/visibility:")
@@ -594,11 +637,11 @@ def moves_table(steps, players, k):
     rows = []
     for i, s in enumerate(steps):
         m = s["move"]
-        status = ("⛔ loss" if s["loss"] else "⛔ not counted" if s["error"] else "⚠️ accepted for 0" if s["forced"]
+        status = ("⛔ challenged" if s["challenged"] else "⛔ loss" if s["loss"] else "⛔ not counted" if s["error"] else "⚠️ accepted for 0" if s["forced"]
                   else "✅ scored" if m else f"⏭️ {s['kind'].lower()}")
-        words = (s["error"] if s["error"] else s["forced"] if s["forced"] else describe_words(m) if m else "")
+        words = (s["error"] if s["error"] else s["forced"] if s["forced"] else describe_words(m, s["verdict"]) if m else "")
         rows.append({"#": i + 1, "Player": s["player"], "Status": status, "Words": words,
-                     "Points": m.score if m else 0, **{p: s["scores"][p] for p in players}, "Photo": s["name"]})
+                     "Points": m.score if m and not s["challenged"] else 0, **{p: s["scores"][p] for p in players}, "Photo": s["name"]})
     table = pd.DataFrame(rows).style.apply(
         lambda row: ["background-color: #fff1c2" if row.name == k else ""] * len(row), axis=1)
     st.dataframe(table, hide_index=True, width="stretch", height=35 * (min(len(rows), 20) + 1) + 3,
@@ -629,7 +672,7 @@ def game_view(photos, reading, players, record=None):
     k = stepper([f"Move {i + 1} · {s['name']}" for i, s in enumerate(steps)], "move")
     step = steps[k]
     before = steps[k - 1]["scores"] if k else {p: 0 for p in players}
-    played = step["player"] if step["move"] else None
+    played = step["player"] if step["move"] and not step["challenged"] else None
     scores.html(players_html(players, colours, step["scores"], before, played))
     end = record.get("end") if record else None
     if end and k == len(steps) - 1:
@@ -642,11 +685,12 @@ def game_view(photos, reading, players, record=None):
     with board_col:
         board_tab, photo_tab, top_tab = st.tabs([":material/grid_view: Board", ":material/photo: Photo",
                                                  ":material/grid_on: Top-down view"])
-        new = {(r, c) for r, c, _ in move.tiles} if move else set()
-        words = {l.cell for w in move.words for l in w.letters} if move else set()
+        shown = move and not step["challenged"]       # a challenged move's tiles are off the board again
+        new = {(r, c) for r, c, _ in move.tiles} if shown else set()
+        words = {l.cell for w in move.words for l in w.letters} if shown else set()
         misread = {(ROW_NAMES.index(m[0]), int(m[1:]) - 1) for m in step["misread"]}
         ghosts = {}
-        if step["error"] and step["result"] is not None:
+        if (step["error"] or step["challenged"]) and step["result"] is not None:
             labels = step["result"]["labels"]
             ignored = {(ROW_NAMES.index(m[0]), int(m[1:]) - 1) for m in step["ignored"]}
             ghosts = {(r, c): labels[r, c] for r, c in zip(*np.nonzero((labels != EMPTY) & (step["board"] == EMPTY)))

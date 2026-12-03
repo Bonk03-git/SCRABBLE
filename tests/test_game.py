@@ -246,3 +246,21 @@ def test_with_losses_six_pauses_and_losses_end_the_game():
     assert game.end() == ("passes", None)
     game.play(place(board, 8, 8, "A"))                             # a move starts the count anew
     assert game.passes == game.losses == 0
+
+
+def test_take_back_undoes_the_last_move_as_a_loss():
+    game = Game(["Ann", "Bob"])
+    first = place(empty_board(), 7, 6, "KOT")
+    game.play(first)
+    bag, racks, scores = game.bag, dict(game.racks), dict(game.scores)
+    _, move = game.play(place(first, 6, 7, "KOS", across=False))   # Bob plays KOS through the O
+    assert game.scores["Bob"] > 0 and game.bag < bag
+    assert game.take_back() == ("Bob", move)
+    assert (game.board == first).all() and game.scores == scores
+    assert game.bag == bag and game.racks == racks
+    assert game.history[-1] == ("Bob", None) and game.losses == 1 and game.player == "Ann"
+    with pytest.raises(ValueError):                                # only once, and only a move
+        game.take_back()
+    game.play(first)                                               # a pause can't be taken back
+    with pytest.raises(ValueError):
+        game.take_back()

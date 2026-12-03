@@ -11,7 +11,11 @@ legal move, the clock goes back to the moment it was pressed: the time the next 
 meanwhile is given back, the turn returns to the player who pressed and the clock stops. Then S
 counts the move as a loss (PFS 3.2.3: the player takes the tiles back, scores 0 and the next
 player's time runs), and Enter (after the tiles or the camera are put right, if the photo was
-misread) ends the turn again with a new photo. The rules are PFS's: a player whose time
+misread) ends the turn again with a new photo. C challenges the last move ("Sprawdzam", PFS 4.7):
+the player whose turn it is checks the words the previous player just made in the dictionary
+(scrabble.words, sjp.pl) before ending their own turn; if one is not allowed, that move is taken
+back as a loss (4.8.1: the tiles go back on the rack, 0 points), otherwise nothing changes (4.8.3).
+The clock doesn't say whether a word is allowed before it is challenged. The rules are PFS's: a player whose
 runs out makes no more moves and the others play on (6.2.1). The game ends when the bag is empty
 and a player has played their last tile, when every player still playing paused twice in a row, or
 when everyone's time has run out (see scrabble.game); the clock then stops, asks for the points
@@ -50,6 +54,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from scrabble.game import OUT, PASSES, TIME, Game, MoveError, describe, end_text, final_scores, natural_key, save_record
+from scrabble.words import Dictionary
 
 PAGE = """<!doctype html>
 <html lang="en">
@@ -198,6 +203,10 @@ function loss() {                         // S: the refused move counts as a los
   render();
 }
 
+function challenge() {                   // C: the player whose turn it is challenges the last move (PFS 4.7)
+  send("challenge", {turn: turn, player: PLAYERS[turn]});
+}
+
 function retake() {                       // Enter: the photo was misread, so take a new one
   turn = refused; refused = null;
   running = true; since = now();
@@ -313,7 +322,7 @@ function render() {
      : refused !== null ? "Move refused: " + PLAYERS[refused] + "'s turn again  ·  S: count it as a loss "
        + "(tiles back on the rack, 0 points)  ·  Enter: it was misread, take a new photo  ·  R: reset"
      : since === null ? "Enter / Space: start  ·  " + PLAYERS[0] + " begins"
-     : running ? "Enter / Space: end turn  ·  X: end turn with an exchange  ·  P: pause"
+     : running ? "Enter / Space: end turn  ·  X: end turn with an exchange  ·  C: challenge the last move  ·  P: pause"
      : "Paused  ·  P: resume  ·  R: reset")
     + (bag !== null && bag !== undefined ? "  ·  Bag: " + bag + " tiles" : "");
 }
@@ -322,6 +331,7 @@ document.addEventListener("keydown", e => {
   if (e.repeat || e.target.tagName === "INPUT") return;      // typing the racks' points
   if (e.key === "Enter" || e.key === " ") { e.preventDefault(); endTurn(); }
   else if ((e.key === "x" || e.key === "X") && running) endTurn(true);
+  else if ((e.key === "c" || e.key === "C") && running && SCORING && refused === null && !over) challenge();
   else if (e.key === "p" || e.key === "P") pause();
   else if ((e.key === "s" || e.key === "S") && refused !== null && !over) loss();
   else if ((e.key === "r" || e.key === "R") && !running) reset();
@@ -371,11 +381,15 @@ class Scorer:
     `python -m scrabble.game`; the clock then gives the turn back to the player, who either counts
     it as a loss (`loss`, PFS 3.2.3) or, if the photo was misread, ends the turn again for a new one.
     With `accept_refused` its tiles go on the board for 0 points instead.
+    The next player can challenge a scored move (`challenge`) until their own turn ends; its words
+    are looked up in `dictionary` (a words.Dictionary) as soon as it is scored, so the answer is
+    usually ready by then.
     Turns and resets coming from several requests at once are run in order with `in_order`."""
 
-    def __init__(self, players, photos, read, accept_refused=False, camera=None):
+    def __init__(self, players, photos, read, accept_refused=False, camera=None, dictionary=None):
         self.players, self.photos, self.read = list(players), Path(photos), read
         self.accept_refused, self.camera = accept_refused, camera
+        self.dictionary = dictionary
         self.order = threading.Condition()
         self.issued = self.served = 0               # tickets given out, and turns or resets run
         self.folder = None
@@ -388,6 +402,7 @@ class Scorer:
         self.folder, self.moves = None, []      # with a camera: this game's folder and record
         self.final = None                       # scores after the end of the game's reckoning
         self.refused = None                     # the player whose last turn was refused, until it is settled
+        self.challengeable = None               # the player whose scored move can still be challenged
         if self.camera is not None:             # the preview shows the new game at once
             save_record(self.game_folder(), self.players, self.moves)
 
@@ -450,13 +465,13 @@ class Scorer:
     def record(self, path, index, forced=False, exchange=False, refused=False):
         if self.camera is not None:
             self.moves.append({"photo": path.name, "player": self.players[index], "forced": forced,
-                               "refused": refused, "loss": False, "exchange": exchange})
+                               "refused": refused, "loss": False, "exchange": exchange, "challenged": False})
             save_record(self.folder, self.players, self.moves)
 
     def turn(self, index, exchange=False):
         """Score the turn of player `index` (`exchange`: they marked it as an exchange on the clock);
         returns the text to show. A refused move leaves `refused` set to `index`."""
-        self.refused = None
+        self.refused = self.challengeable = None
         try:
             path = self.take_photo()
         except ValueError as e:
@@ -471,8 +486,13 @@ class Scorer:
             return f"{path.name}  {self.players[index]}: {e}"
         self.game.turn = index          # the clock, not the order of the photos, says who played
         try:
-            text = describe(*self.game.play(board, exchange=exchange), exchange=exchange)
+            player, move = self.game.play(board, exchange=exchange)
+            text = describe(player, move, exchange=exchange)
             self.record(path, index, exchange=exchange)
+            if move is not None:
+                self.challengeable = index
+                if self.dictionary is not None:
+                    self.dictionary.prefetch([w.text for w in move.words])
         except MoveError as e:
             self.record(path, index, forced=self.accept_refused, exchange=exchange, refused=not self.accept_refused)
             if not self.accept_refused:
@@ -492,7 +512,7 @@ class Scorer:
         player = self.players[index]
         if self.refused != index:
             return f"{player}: no refused move to count as a loss"
-        self.refused = None
+        self.refused = self.challengeable = None
         self.game.turn = index
         self.game.lose()
         if self.camera is not None and self.moves:
@@ -500,9 +520,39 @@ class Scorer:
             save_record(self.folder, self.players, self.moves)
         return f"{player}: loss, the tiles go back on the rack for 0 points"
 
+    def challenge(self, index):
+        """Player `index` challenges the last move (PFS 4.7, all its words: 4.7.6); returns the text to
+        show. A word that is not allowed takes the move back as the mover's loss (4.8.1); if every word
+        is allowed nothing changes (4.8.3). A move is challenged only once (4.7.5), unless the
+        dictionary couldn't answer: then it can be challenged again."""
+        challenger = self.players[index]
+        if self.challengeable is None or self.challengeable == index:
+            return f"{challenger}: no move to challenge"
+        if self.dictionary is None:
+            return f"{challenger}: no dictionary to check the words in"
+        mover = self.players[self.challengeable]
+        words = [w.text for w in self.game.history[-1][1].words]
+        verdict = self.dictionary.check(words)
+        wrong = [w for w in words if verdict[w] is False]
+        unchecked = [w for w in words if verdict[w] is None]
+        if not wrong and unchecked:
+            return (f"{challenger} challenged {mover}'s move: no answer from the dictionary for "
+                    f"{', '.join(unchecked)} (C: try again)")
+        self.challengeable = None
+        if not wrong:
+            return f"{challenger} challenged {mover}'s move: {', '.join(words)} allowed, the move stands"
+        self.game.take_back()
+        self.game.turn = index
+        if self.camera is not None and self.moves:
+            self.moves[-1]["loss"] = self.moves[-1]["challenged"] = True
+            save_record(self.folder, self.players, self.moves)
+        return (f"{challenger} challenged {mover}'s move: {', '.join(wrong)} not allowed; {mover} takes "
+                f"the tiles off the board, a loss for 0 points")
+
     def time_out(self, index):
         """Player `index`'s time ran out (PFS 6.2.1); returns the text to show."""
         player = self.players[index]
+        self.challengeable = None
         self.game.time_out(player)
         playing = [p for p in self.players if p not in self.game.timed_out]
         if not playing:
@@ -611,12 +661,12 @@ def make_server(players, minutes, port=0, host="127.0.0.1", scorer=None, camera=
             if camera and url.path in ("/camera/photo", "/camera/grid"):
                 self.camera_post(url)
                 return
-            if url.path not in ("/turn", "/timeout", "/loss", "/reset", "/end"):
+            if url.path not in ("/turn", "/timeout", "/loss", "/challenge", "/reset", "/end"):
                 self.send_error(404)
                 return
             try:
                 data = json.loads(self.body())
-                if url.path in ("/turn", "/timeout", "/loss"):
+                if url.path in ("/turn", "/timeout", "/loss", "/challenge"):
                     player = str(data["player"])
                     index = int(data.get("turn", players.index(player) if player in players else -1))
                     if not 0 <= index < len(players):
@@ -639,6 +689,8 @@ def make_server(players, minutes, port=0, host="127.0.0.1", scorer=None, camera=
                 print(f"{player}: time ran out", flush=True)
             elif url.path == "/loss":
                 print(f"{player}: loss", flush=True)
+            elif url.path == "/challenge":
+                print(f"{player}: challenge", flush=True)
             if scorer is None:
                 self.reply()
                 return
@@ -650,6 +702,9 @@ def make_server(players, minutes, port=0, host="127.0.0.1", scorer=None, camera=
                     text = scorer.time_out(index)
                 elif url.path == "/loss":
                     text = scorer.loss(index)
+                elif url.path == "/challenge":
+                    text = scorer.challenge(index)
+                    print(f"  {text}", flush=True)
                 elif url.path == "/end":
                     text = scorer.finish(reason, player, racks)
                     print(f"  {text}: {', '.join(f'{p} {s}' for p, s in scorer.final.items())}", flush=True)
@@ -754,12 +809,12 @@ def main():
         corner_model = load_corner_model(args.corner_model)
         read = board_reader(corner_model, fit=not args.no_fit)
         if args.photos:
-            scorer = Scorer(args.players, args.photos, read, args.accept_refused)
+            scorer = Scorer(args.players, args.photos, read, args.accept_refused, dictionary=Dictionary())
         else:
             from scrabble.camera_page import CameraPage, grid_finder
             camera, find_grid = CameraPage(), grid_finder(corner_model, fit=not args.no_fit)
             args.games.mkdir(parents=True, exist_ok=True)
-            scorer = Scorer(args.players, args.games, read, args.accept_refused, camera)
+            scorer = Scorer(args.players, args.games, read, args.accept_refused, camera, Dictionary())
             print(f"Camera page: each game goes into a new folder in {args.games}", flush=True)
     if camera and not args.no_preview:
         preview, preview_url = start_preview(args.preview_port)

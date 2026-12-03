@@ -158,9 +158,9 @@ def test_camera_photos_and_record_are_saved_per_game(tmp_path):
     first = scorer.folder
     assert sorted(p.name for p in first.iterdir()) == ["001.jpg", "002.jpg", "003.jpg", "game.json"]
     assert game.load_record(first) == {"players": ["Ann", "Bob"], "moves": [
-        {"photo": "001.jpg", "player": "Bob", "forced": False, "refused": False, "loss": False, "exchange": False},
-        {"photo": "002.jpg", "player": "Ann", "forced": False, "refused": False, "loss": False, "exchange": False},
-        {"photo": "003.jpg", "player": "Bob", "forced": False, "refused": True, "loss": True, "exchange": False}]}
+        {"photo": "001.jpg", "player": "Bob", "forced": False, "refused": False, "loss": False, "exchange": False, "challenged": False},
+        {"photo": "002.jpg", "player": "Ann", "forced": False, "refused": False, "loss": False, "exchange": False, "challenged": False},
+        {"photo": "003.jpg", "player": "Bob", "forced": False, "refused": True, "loss": True, "exchange": False, "challenged": False}]}
     scorer.reset()                                    # a new game gets a new folder
     scorer.turn(0)
     assert scorer.folder != first and scorer.folder.parent == tmp_path
@@ -311,3 +311,42 @@ def test_exchange_marked_on_the_clock_is_not_a_pause(tmp_path):
     assert scorer.turn(1, exchange=True).endswith("Bob: exchange")
     assert scorer.game.passes == 0 and scorer.game.end() is None
     assert game.load_record(scorer.folder)["moves"][-1]["exchange"] is True
+
+
+class FakeDictionary:
+    def __init__(self, allowed, unchecked=()):
+        self.allowed, self.unchecked, self.prefetched = set(allowed), set(unchecked), []
+
+    def prefetch(self, words):
+        self.prefetched += words
+
+    def check(self, words):
+        return {w: None if w in self.unchecked else w in self.allowed for w in words}
+
+
+def test_challenge_takes_back_a_move_with_a_word_not_allowed(tmp_path):
+    first = board_with((7, 7, "A"), (7, 8, "S"))
+    second = board_with((7, 7, "A"), (7, 8, "S"), (8, 7, "B"))
+    boards = {1: first, 2: second, 3: second, 4: second}
+    import cv2
+    read = lambda path: boards[round(cv2.imread(str(path))[8, 8, 0] / 60)]
+    words = FakeDictionary({"AS"})
+    scorer = clock.Scorer(["Ann", "Bob"], tmp_path, read, camera=FakeCamera(), dictionary=words)
+    scorer.turn(0)                                                  # Ann: AS
+    assert words.prefetched == ["AS"]
+    assert scorer.challenge(0) == "Ann: no move to challenge"     # not your own move
+    assert scorer.challenge(1) == "Bob challenged Ann's move: AS allowed, the move stands"
+    assert scorer.challenge(1) == "Bob: no move to challenge"     # only once (PFS 4.7.5)
+    scorer.turn(1)                                                  # Bob: AB
+    words.unchecked = {"AB"}
+    assert "no answer from the dictionary for AB" in scorer.challenge(0)
+    words.unchecked = set()
+    assert "AB not allowed; Bob takes the tiles off the board" in scorer.challenge(0)
+    assert (scorer.game.board == first).all() and scorer.game.scores == {"Ann": 4, "Bob": 0}
+    assert scorer.game.history[-1] == ("Bob", None) and scorer.game.player == "Ann"
+    assert game.load_record(scorer.folder)["moves"][-1] == {
+        "photo": "002.jpg", "player": "Bob", "forced": False, "refused": False, "loss": True, "exchange": False,
+        "challenged": True}
+    scorer.turn(0)                                                  # Ann lays AB herself
+    scorer.turn(1)                                                  # Bob pauses
+    assert scorer.challenge(0) == "Ann: no move to challenge"     # a pause has no words
