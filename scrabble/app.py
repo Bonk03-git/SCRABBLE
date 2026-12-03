@@ -34,7 +34,7 @@ from scrabble.board import CELLS, IMAGE_EXTS, rectify
 from scrabble.corners import draw, fit, load_model as load_corner_model, predict_corners
 from scrabble.game import (BINGO, LETTER_BONUS, OUT, PREMIUMS, RACK, RECORD, VALUES, WORD_BONUS, Game, MoveError,
                            drop_isolated, end_text, final_scores, load_record, natural_key)
-from scrabble.letters import MODEL_PATH, draw_read, load_model, read_board
+from scrabble.ocr import draw_read, load_model, read_board
 from scrabble.tiles import EMPTY, ROW_NAMES, CELL_PX
 
 PHOTOS_ROOT = Path("test_photos")
@@ -677,9 +677,8 @@ def main():
                                         format_func=lambda v: f"{views[v]} {v}", width="stretch")
 
     corner_models = sorted(Path("models").glob("corners*.pt"))
-    if not corner_models or not MODEL_PATH.exists():
-        st.error("**Models missing.** Train them first:\n\n"
-                 "```\npython -m scrabble.corners train\npython -m scrabble.letters train\n```",
+    if not corner_models:
+        st.error("**Corner model missing.** Train it first:\n\n```\npython -m scrabble.corners train\n```",
                  icon=":material/error:")
         return
     photos, record = choose_photos(allow_camera=view == PHOTO)

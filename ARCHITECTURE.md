@@ -5,8 +5,8 @@ How the system works, step by step: the datasets, the models, reading a board, s
 ## Pipeline overview
 
 ```
-photo ──► corner model ──► grid fit ──► top-down board ──► 15×15 cells ──► tile classifier ──► board
-        (scrabble/corners.py)  (scrabble/board.py)                        (scrabble/letters.py)
+photo ──► corner model ──► grid fit ──► top-down board ──► 15×15 cells ──► tile reader (OCR) ──► board
+        (scrabble/corners.py)  (scrabble/board.py)                        (scrabble/ocr.py)
 
 board before + board after ──► move and score (scrabble/game.py)
 
@@ -21,7 +21,8 @@ clock press ──► camera page photo ──► read the board ──► score
 | `scrabble/corners.py` | the corner model: training, evaluation, `predict_corners` |
 | `scrabble/board.py` | board corners → 15×15 grid, fitting it to the printed lines, top-down view and cells |
 | `scrabble/tiles.py` | tile layouts and the labelled cell dataset cut from their photos |
-| `scrabble/letters.py` | the tile classifier and the full photo → letters pipeline |
+| `scrabble/ocr.py` | the tile reader the game uses: tile colour, the letter's shape and EasyOCR |
+| `scrabble/letters.py` | the earlier tile reader, a trained ResNet18 classifier (kept for comparison) |
 | `scrabble/game.py` | finding and scoring moves, the bag, racks and end of the game |
 | `scrabble/clock.py` | the game clock server, scoring every turn |
 | `scrabble/camera_page.py` | the browser camera page that takes the photos |
@@ -248,7 +249,22 @@ Adds the 4 corners of the 15×15 cell grid to every label as `"grid"` (same orde
 
 The fit can't fix a grid more than about a cell off. `GRID_IN_BOARD` was measured mostly on one board, so on other board editions (for example the one with star-shaped premium squares) the grid can land on the wrong lines; check those photos on the sheets.
 
-## Training the tile classifier
+## Reading tiles with OCR
+
+`scrabble/ocr.py` reads the tiles without training on this board's tiles. `game.py`, `clock.py` and `app.py` use it. Each cell (a 64 px cell with 16 px of context around it) is read in three steps:
+
+1. **Tile or empty.** The share of cream pixels in the middle of the cell (HSV: hue 14–35, saturation 25–150, value ≥ 110). At least 35% makes it a tile. The board's squares (teal, salmon, red, blue) stay below that; a hue limit of 14 keeps the salmon premium squares and the centre star out.
+2. **The letter's shape.** Adaptive thresholding finds the dark strokes. The letter's body is the stroke-sized component (28–80% of a cell high) nearest the centre that doesn't run out of the crop. Small components just above it (dots, accents) and at its bottom (ogonki) are added. The value digit, the tile's edges and neighbouring tiles are left out. A tile with no such shape is a blank.
+3. **The letter.** The shape is drawn black on white, 48 px high, and EasyOCR's recognizer (the Polish model) reads it, limited to the 32 letters of the set. It is read twice, with white margins of 10 and 16 px on the sides, and the surer answer is kept: I (a lone bar) is only read with narrow margins, round letters like O read better with wide ones. Anything that isn't exactly one letter counts as a blank.
+
+```bash
+python -m scrabble.ocr evaluate [--per-class N]   # accuracy on the labelled cells in dataset/tiles/cells
+python -m scrabble.ocr predict test_photos        # read boards in photos (a folder or a single file)
+```
+
+EasyOCR downloads its weights (about 100 MB) to `~/.EasyOCR/` on first use. It is installed with `pip install --no-deps easyocr==1.7.2` (`./start` does this when it creates `.venv`), because its own requirement, `opencv-python-headless`, would replace `opencv-python` and its windows. Its other dependencies are in `requirements.txt`.
+
+## Training the tile classifier (earlier reader)
 
 `scrabble/letters.py` trains a ResNet18 (no YOLO) that tells which tile is in a cell: one of the 32 letters, a blank, or nothing. It uses the cells cut by `python -m scrabble.tiles extract`. Validation uses whole photos the network never saw.
 
@@ -280,7 +296,7 @@ A simple local web app shows what the system reads and how it scores, so you can
 python -m streamlit run scrabble/app.py    # Windows (in the activated .venv)
 ```
 
-It opens in the browser at http://localhost:8501; stop it with Ctrl+C in the terminal. It needs both models (`models/corners*.pt` and `models/letters.pt`, see the training sections above).
+It opens in the browser at http://localhost:8501; stop it with Ctrl+C in the terminal. It needs a corner model (`models/corners*.pt`, see the training sections above); tiles are read with OCR (see "Reading tiles with OCR").
 
 **Sidebar.** It opens on the **Game** view, the `corners.pt` corner model and the `test_photos/gameplay/1` folder (the first sample game; `test_photos/gameplay/2` is the second). You can change:
 - the view: **Game** or **Single photo**;
@@ -379,6 +395,18 @@ Measured on 2026-10-26, after retraining both models on the CPU (no GPU; about 3
 | the earlier model (board corners, grid from `GRID_IN_BOARD`) | 2.6% | 2.5% | 5.3% | 0 |
 
 The earlier model was trained with a different validation split, so some of these photos were among its training photos and its numbers are a bit too good. The new model's one miss (15.2%, about 2 cells) is a WhatsApp photo (`WhatsApp Image 2026-10-24 at 14.15.08 (5).jpeg`). The earlier model can't be used with the current code: `predict_corners` expects grid corners from the network.
+
+**OCR tile reader** (`scrabble/ocr.py`, measured on 2026-12-03, about 3–5 ms per cell on the CPU):
+
+| | OCR reader | ResNet18 classifier |
+|---|---|---|
+| all 13 275 labelled layout cells (`python -m scrabble.ocr evaluate`) | 98.7% | 100% on held-out photos (the rest are its training data) |
+| `test_photos/gameplay/1/`: moves scored correctly | **13 of 13** (111 : 90) | 13 of 13 |
+| `test_photos/gameplay/2/`: moves scored correctly | **18 of 18** (173 : 202) | 18 of 18 |
+| `test_photos/gameplay/2/`: old tiles read differently later | **0** | 1 (A10, I read as T) |
+| the centre star on the 5 empty boards in `test_photos/` | **empty on all 5** | read as K on 2 |
+
+On the layout cells, almost every mistake is a letter read as a blank (no letter shape found or nothing recognised, most often A, Y, E, I and W); a letter read as another letter is rare. Across all `test_photos/` (1565 tiles) the two readers disagree on 12 cells: 3 are the ResNet's mistakes above, 3 are a tile lying loose across cell borders, and 6 are the OCR reader's mistakes, all in one series of `test_photos/words/` photos with strong glare: washed-out K, R and Ż read as blanks, and glare-white empty cells taken for tiles. Glare is its main weakness; the cream test and the thresholds are tuned to this board and its cream tiles.
 
 **Tile classifier** (59 photos of the 6 tile layouts, 15 epochs): 100% of cells correct on the 9 held-out layout photos. On the 5 empty boards in `test_photos/`, 3 read empty; on the other 2 the centre star is read as K, but only with 20–24% confidence, so it is marked unsure.
 

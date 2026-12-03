@@ -1,7 +1,7 @@
 """Game logic: find the move between two read boards and score it.
 
 A board is a CELLS x CELLS grid of tile symbols ('.' = empty, '?' = blank), as returned by
-scrabble.letters.read_board. Words are not checked against a dictionary yet, and a blank
+scrabble.ocr.read_board. Words are not checked against a dictionary yet, and a blank
 always scores 0 (which letter it stands for is not asked).
 
 Usage:
@@ -376,7 +376,7 @@ def main():
     import cv2
     from scrabble.corners import load_model as load_corner_model, predict_corners
     from scrabble.board import IMAGE_EXTS
-    from scrabble.letters import load_model, read_board
+    from scrabble.ocr import load_model, read_board
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("photos", type=Path)

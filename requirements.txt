@@ -6,3 +6,11 @@ pytest==9.1.1
 streamlit==1.65.0
 torch==2.14.1+cu130
 torchvision==0.29.1+cu130
+# EasyOCR without its own dependencies: it asks for opencv-python-headless, which would replace opencv-python.
+# Install with: pip install --no-deps easyocr==1.7.2 (./start does it when it creates .venv)
+pyclipper==1.4.0
+python-bidi==0.6.12
+PyYAML==6.0.4
+scikit-image==0.26.0
+scipy==1.17.1
+shapely==2.2.0

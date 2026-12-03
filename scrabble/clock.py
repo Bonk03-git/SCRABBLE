@@ -347,7 +347,7 @@ def board_reader(corner_model, fit=True):
     """A function photo path -> read board, with the letter model loaded once."""
     import cv2
     from scrabble.corners import predict_corners
-    from scrabble.letters import load_model, read_board
+    from scrabble.ocr import load_model, read_board
 
     model = load_model()
 

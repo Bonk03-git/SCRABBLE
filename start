@@ -18,6 +18,7 @@ if [ ! -x .venv/bin/python ]; then
     echo "Creating .venv (Python 3.11)..."
     /usr/bin/python3.11 -m venv .venv
     .venv/bin/pip install -q -r requirements.txt
+    .venv/bin/pip install -q --no-deps easyocr==1.7.2   # its deps would replace opencv-python
 fi
 
 qt_fonts=.venv/lib/python3.11/site-packages/cv2/qt/fonts
